@@ -1,0 +1,778 @@
+% !TEX program = xelatex
+% 2026 總統盃無人機競賽 — 場地地理情報與優先權路徑規劃
+% Build: latexmk -xelatex path-planning-zh.tex
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{fontspec}
+\usepackage{xeCJK}
+\setCJKmainfont{Noto Serif CJK TC}
+\setCJKsansfont{Noto Sans CJK TC}
+\setCJKmonofont{Noto Sans CJK TC}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,decorations.pathreplacing}
+\usepackage{float}
+\usepackage{booktabs}
+\usepackage{caption}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage[unicode,colorlinks=true,linkcolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+
+\newtheorem{prop}{命題}[section]
+\newtheorem{lem}[prop]{引理}
+\newtheorem{defn}[prop]{定義}
+\newtheorem{thm}[prop]{定理}
+\renewcommand\proofname{證明}
+\floatname{algorithm}{演算法}
+\renewcommand{\algorithmicrequire}{\textbf{輸入:}}
+\renewcommand{\algorithmicensure}{\textbf{輸出:}}
+
+\tikzset{
+  blk/.style={draw=black!70, rounded corners=2pt, align=center, minimum height=8mm, inner sep=2.2mm, fill=blue!8, font=\small},
+  dat/.style={draw=black!60, align=center, inner sep=1.8mm, fill=orange!15, rounded corners=1pt, font=\small},
+  arr/.style={-{Stealth[length=2.6mm]}, thick},
+  lbl/.style={font=\footnotesize},
+}
+
+\title{\textbf{2026 總統盃無人機競賽\\場地地理情報與優先權路徑規劃}\\
+\large 官方座標整編、網路來源交叉驗證、TWD97 轉換、\\
+優先權搜索理論與演算法設計 --- 附證明與數值示例}
+\author{uav-target-locator 專案}
+\date{2026 年 7 月}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+本文件整編\textbf{總統盃無人機競賽「無人機關鍵技術挑戰賽」規章}~\cite{rulebook}
+給出的全部場地座標(起降區四角、初賽飛行區域六頂點、WGS84$\leftrightarrow$TWD97
+對照樣本點),以 OpenStreetMap 地理編碼交叉驗證真實場地
+(嘉義縣朴子市\textbf{亞洲無人機 AI 創新應用研發中心}) 的位置,
+並自行實作 TWD97(TM2)投影轉換、以規章樣本點驗證至 $0.41$ m。
+在此地理框架上,我們把初賽(10 分鐘、辨識乙個目標、時間優先)與
+決賽(30 分鐘、10 個目標、分級計分)分別形式化為
+\textbf{期望首達時間最小化}與\textbf{帶時間預算的收益導向路線問題
+(orienteering)},提出三層字典序優先權模型(安全 $\succ$ 期望得分 $\succ$ 時間)
+與對應演算法:初賽用 $p/t$ 指標貪婪掃描(附最適性交換論證證明),
+決賽用邊際效益密度貪婪插入 + 2-opt + 滾動視野貝氏重規劃。
+全部關鍵常數(作業高度帶 $61$--$67$ m、有效掃描帶寬 $81$ m、
+掃描速度上限、返航保護時刻 $T_{\mathrm{abort}}\approx 7.3$ min)
+均由感測幾何與場地尺寸推導,並附數值示例與證明。
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+%=====================================================================
+\section{場地地理情報}
+%=====================================================================
+
+\subsection{官方座標(賽事規章)}
+
+規章~\cite{rulebook}第 4 頁給出\textbf{起降區}四角 WGS84 座標,第 10 頁給出
+\textbf{初賽飛行區域}(黃色區域)六個頂點,第 9 頁另附一組
+WGS84$\leftrightarrow$TWD97 對照樣本點。活動地點為
+\textbf{亞洲無人機 AI 創新應用研發中心}(嘉義縣朴子市學府路二段 52 之 16 號,
+下稱亞創中心)。飛行高度限制 \textbf{200--400 呎}(對地 $61.0$--$121.9$ m)。
+
+本文所有平面座標一律採用 \textbf{TWD97 / TM2}(EPSG:3826)為規劃座標系
+(見 \S\ref{sec:twd97}),並以規章樣本點
+$O=(23.450726^\circ\mathrm{N},\,120.286136^\circ\mathrm{E})
+ =(177064.1,\,2594375.6)_{\mathrm{TWD97}}$
+為相對原點;下表「相對座標」即 $(x,y)=(E-E_O,\,N-N_O)$,單位公尺。
+
+\begin{table}[H]
+\centering\small
+\caption{起降區四角(規章值)與本文換算。實測邊長 $254\times71$ m,
+與規章場配圖標註 $245\times65$ m 一致(標註為概數)。}
+\begin{tabular}{clcc}
+\toprule
+角點 & WGS84(緯, 經) & TWD97 $(E,N)$ & 相對座標 $(x,y)$ m\\
+\midrule
+$C_1$ & 23.451915, 120.286446 & (177096.4, 2594507.1) & $(+32.3,\ +131.5)$\\
+$C_2$ & 23.452011, 120.285761 & (177026.5, 2594518.1) & $(-37.6,\ +142.5)$\\
+$C_3$ & 23.449746, 120.285365 & (176984.8, 2594267.5) & $(-79.3,\ -108.1)$\\
+$C_4$ & 23.449646, 120.286061 & (177055.8, 2594256.0) & $(-8.3,\ -119.6)$\\
+\midrule
+中心 $H$ & $\approx$ 23.450831, 120.285909 & (177040.9, 2594387.2) & $(-23.2,\ +11.6)$\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[H]
+\centering\small
+\caption{初賽飛行區域六頂點,依逆時針整理(括號內為規章列出順序)。
+面積 $0.947\ \mathrm{km}^2$,周長 $4418$ m,外包矩形 $1744\times857$ m
+(與規章圖 8 標註「$1.7$ k $\times$ 600 m」相符)。}
+\begin{tabular}{clccc}
+\toprule
+頂點 & WGS84(緯, 經) & 相對座標 $(x,y)$ m & 至下一頂點邊長\\
+\midrule
+$V_2$ & 23.45174, 120.27314 & $(-1327.3,\ +118.9)$ & 777.7 m\\
+$V_6$ & 23.45044, 120.28062 & $(-563.8,\ -28.9)$ & 789.1 m\\
+$V_4$ & 23.44928, 120.28824 & $(+214.2,\ -161.2)$ & 584.7 m\\
+$V_3$ & 23.45424, 120.29020 & $(+417.2,\ +387.1)$ & 883.2 m\\
+$V_5$ & 23.45564, 120.28169 & $(-451.6,\ +546.5)$ & 800.0 m\\
+$V_1$ & 23.45695, 120.27399 & $(-1237.5,\ +695.5)$ & 583.5 m\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+規章第 11 頁明示\textbf{目標區(紅色區域)位於飛行區域西邊};
+初賽目標為 3 輛靜止之公路局核可車輛,車頂放置 $80\times80$ cm 紅底白 X 指認圖。
+決賽(規章第 14 頁)則以亞創中心為圓心\textbf{半徑 5 km}內劃設飛行區域
+(決賽前一日公告),共 \textbf{10 個目標:7 個在飛行區域內、
+3 個在飛行區域外推 300 m 範圍內},型別為民用車輛(帶指認圖)、
+運輸車輛(悍馬/吉普)、兩棲登陸裝甲車氣模三類。
+
+\subsection{網路來源交叉驗證}
+\label{sec:crosscheck}
+
+以 OpenStreetMap Nominatim 地理編碼查詢「亞洲無人機AI創新應用研發中心」
+得唯一結果~\cite{osm}:
+\[
+(23.4506680^\circ\mathrm{N},\ 120.2870651^\circ\mathrm{E}),\qquad
+\text{顯示名稱:亞洲無人機AI創新應用研發中心, 52之16, 學府路二段, 大葛里, 朴子市, 嘉義縣}.
+\]
+換算相對座標為 $(+94.9,\,-6.9)$ m,即\textbf{起降區中心東方約 120 m}
+--- 正是規章場配圖(圖 4)中起降跑道東側的「嘉義縣新創基地」大樓,
+地址亦與規章、中心官網~\cite{spacechiayi}與維基百科~\cite{wiki}一致。
+三個獨立來源(規章座標、OSM 地理編碼、官方地址)互相吻合,
+可判定規章座標即真實場地,無需再修正。
+
+\subsection{TWD97(TM2)轉換與樣本點驗證}
+\label{sec:twd97}
+
+規章要求\textbf{繳回座標以 TWD97 呈現},而機上管線輸出為 WGS84
+(\texttt{CAMERA\_TRACKING\_GEO\_STATUS} 之 lat/lon),
+故轉換必須內建於賽務流程。TWD97 平面座標採橫麥卡托二度分帶(TM2):
+GRS80 橢球($a=6378137$ m,$1/f=298.257222101$),
+中央子午線 $\lambda_0=121^\circ$E,尺度因子 $k_0=0.9999$,
+橫座標平移 $250{,}000$ m。以標準級數式(Snyder)實作:
+\begin{align}
+E &= E_0 + k_0 N \Big(A + (1-T+C)\tfrac{A^3}{6}
+      + (5-18T+T^2+72C-58e'^2)\tfrac{A^5}{120}\Big),\\
+N_{\mathrm{coord}} &= k_0\Big(M + N\tan\varphi\big(\tfrac{A^2}{2}
+      + (5-T+9C+4C^2)\tfrac{A^4}{24}
+      + (61-58T+T^2+600C-330e'^2)\tfrac{A^6}{720}\big)\Big),
+\end{align}
+其中 $A=(\lambda-\lambda_0)\cos\varphi$、$T=\tan^2\varphi$、
+$C=e'^2\cos^2\varphi$、$N$ 為卯酉圈曲率半徑、$M$ 為子午線弧長。
+
+\textbf{驗證}:代入規章樣本點 $(23.450726,120.286136)$ 得
+$(177064.103,\ 2594375.590)$,與規章值 $(177063.6944,\ 2594375.6193)$
+相差 $(+0.41,\ -0.03)$ m。此偏差量級與 WGS84(現行框架)對
+TWD97(ITRF94@1997.0)之框架/板塊漂移一致,遠小於計分最嚴格級距 50 m,
+可直接使用;若需公分級可另加內政部國土測繪中心公告之七參數。
+
+\subsection{場地全圖}
+
+\begin{figure}[H]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[scale=6]
+  % flight polygon
+  \draw[fill=yellow!12, draw=yellow!55!black, very thick]
+    (-1.327,0.119) -- (-0.564,-0.029) -- (0.214,-0.161) -- (0.417,0.387)
+    -- (-0.452,0.546) -- (-1.238,0.695) -- cycle;
+  % assumed red target zone (west part, clipped at x=-0.5)
+  \draw[fill=red!16, draw=red!60!black, thick, dashed]
+    (-1.327,0.119) -- (-0.564,-0.029) -- (-0.5,-0.040)
+    -- (-0.5,0.555) -- (-1.238,0.695) -- cycle;
+  % serpentine sweep sketch inside red zone
+  \draw[red!60!black, thick, -{Stealth[length=2.2mm]}]
+    (-0.56,0.03) -- (-1.25,0.17) -- (-1.25,0.25) -- (-0.57,0.11)
+    -- (-0.58,0.19) -- (-1.26,0.33) -- (-1.26,0.41) -- (-0.59,0.27);
+  % launch zone
+  \draw[fill=green!22, draw=green!45!black, thick]
+    (0.032,0.132) -- (-0.038,0.142) -- (-0.079,-0.108) -- (-0.008,-0.120) -- cycle;
+  % building (OSM)
+  \fill[black] (0.095,-0.007) circle (0.012);
+  % transit arrow launch -> red zone
+  \draw[arr, blue!60!black] (-0.06,0.01) -- (-0.48,0.02);
+  % vertex dots + labels
+  \foreach \x/\y/\n/\a in {-1.327/0.119/$V_2$/west, -0.564/-0.029/$V_6$/south,
+      0.214/-0.161/$V_4$/south, 0.417/0.387/$V_3$/east,
+      -0.452/0.546/$V_5$/north, -1.238/0.695/$V_1$/north}{
+    \fill[yellow!45!black] (\x,\y) circle (0.012);
+    \node[lbl, anchor=\a, yellow!35!black] at (\x,\y) {\n};}
+  % labels
+  \node[lbl, red!60!black, align=center] at (-0.9,0.62)
+    {目標區(西側,依規章圖 8 推估)\\3 輛車頂帶 $80{\times}80$ cm 紅 X 之車輛};
+  \node[lbl, yellow!35!black, align=center] at (0.02,0.47)
+    {初賽飛行區域 $0.947~\mathrm{km}^2$};
+  \node[lbl, green!35!black, anchor=west] at (0.05,0.10)
+    {起降區 $254{\times}71$ m};
+  \node[lbl, anchor=west] at (0.115,-0.007) {亞創中心大樓(OSM)};
+  \node[lbl, blue!60!black] at (-0.27,0.07) {進場 $\approx400$ m};
+  % scale bar + north
+  \draw[very thick] (-0.1,-0.32) -- node[lbl, below]{500 m} (0.4,-0.32);
+  \draw[very thick] (-0.1,-0.34) -- (-0.1,-0.30); \draw[very thick] (0.4,-0.34) -- (0.4,-0.30);
+  \draw[arr] (0.6,-0.36) -- node[lbl, right]{北} (0.6,-0.24);
+\end{tikzpicture}}
+\caption{初賽場地全圖(TWD97 等比例;原點為規章樣本點 $O$)。
+黃色六邊形 = 飛行區域;紅色 = 目標區
+(規章僅說明「西邊」,虛線範圍為本文作業假設,寬度取西側約一半、待現場公告修正);
+綠色 = 起降區;黑點 = OSM 地理編碼之亞創中心大樓。
+紅色蛇行線示意 \S\ref{sec:coverage} 之掃描條帶。}
+\label{fig:map}
+\end{figure}
+
+%=====================================================================
+\section{感測幾何與作業高度帶}
+\label{sec:sensor}
+%=====================================================================
+
+偵測管線(RT-DETR,輸入 $N_{\mathrm{det}}=1280$ px)要辨識兩種物件:
+車輛(長 $\approx4.6$ m)與車頂 $s_{\mathrm{obj}}=0.8$ m 指認圖。
+GoPro 以 Linear 模式取像($1920\times1080$,本文取標稱 HFOV
+$\theta_H=87^\circ$;實際以 \texttt{gopro\_intrinsics.json} 標定值為準)。
+垂直視角 $\theta_V=2\arctan(\tan(\theta_H/2)\cdot 9/16)=56.2^\circ$。
+高度 $h$ 直下拍攝時地面覆蓋(足跡)為
+\begin{equation}
+W(h)=2h\tan\frac{\theta_H}{2},\qquad L(h)=2h\tan\frac{\theta_V}{2}.
+\label{eq:footprint}
+\end{equation}
+
+\begin{prop}[偵測高度上限]\label{prop:hmax}
+若要求目標在偵測輸入中之像素尺寸 $\ge s_{\min}$,則
+\begin{equation}
+h \;\le\; h_{\max}(s_{\min})
+  \;=\; \frac{s_{\mathrm{obj}}\,N_{\mathrm{det}}}{2\,s_{\min}\tan(\theta_H/2)}.
+\end{equation}
+\end{prop}
+\begin{proof}
+直下視時每公尺地物佔 $N_{\mathrm{det}}/W(h)$ px,故目標像素尺寸
+$s_{\mathrm{px}}=s_{\mathrm{obj}}N_{\mathrm{det}}/W(h)
+ = s_{\mathrm{obj}}N_{\mathrm{det}}/(2h\tan(\theta_H/2))$,
+對 $h$ 單調遞減;令 $s_{\mathrm{px}}\ge s_{\min}$ 解出 $h$ 即得。
+\end{proof}
+
+代入指認圖 $s_{\mathrm{obj}}=0.8$ m:
+$h_{\max}(8\,\mathrm{px})=67.4$ m、$h_{\max}(6\,\mathrm{px})=89.9$ m。
+法規下限 200 呎 $=61.0$ m,故\textbf{可靠辨識指認圖的作業高度帶僅
+$61$--$67$ m}(取 8 px 準則);車輛本身在整個法定高度帶內都有
+$25$--$51$ px,任何法定高度都可偵測。
+
+\begin{table}[H]
+\centering\small
+\caption{感測幾何對高度之依賴(HFOV $87^\circ$、擷取 $1920\times1080$、
+偵測輸入 1280 px)。}
+\begin{tabular}{rrrrrr}
+\toprule
+$h$ (m) & 掃幅 $W$ (m) & 縱向 $L$ (m) & GSD (cm/px) & 指認圖 (px) & 車輛 (px)\\
+\midrule
+ 61 & 115.8 &  65.1 &  6.0 & 8.8 & 50.9\\
+ 65 & 123.4 &  69.4 &  6.4 & 8.3 & 47.7\\
+ 80 & 151.8 &  85.4 &  7.9 & 6.7 & 38.8\\
+100 & 189.8 & 106.8 &  9.9 & 5.4 & 31.0\\
+122 & 231.5 & 130.2 & 12.1 & 4.4 & 25.4\\
+\bottomrule
+\end{tabular}
+\label{tab:sensor}
+\end{table}
+
+\paragraph{有效掃描帶寬與條帶間距。}
+GoPro 邊緣殘餘畸變與確認邏輯(指認圖框需充分落在車框內)使
+畫面邊緣的辨識不可靠,取中央 $70\%$ 為有效帶:
+$W_{\mathrm{eff}}=0.7\,W(61\,\mathrm{m})=81$ m,即蛇行(boustrophedon)
+條帶間距。相鄰帶重疊 $W-W_{\mathrm{eff}}=35$ m,保證每一地點
+至少一次落在中央帶。
+
+\paragraph{速度上限(動態模糊)。}
+曝光 $t_e$ 下模糊量為 $v\,t_e$;要求模糊 $<1$ GSD:
+$v \le \mathrm{GSD}/t_e$。$h=61$ m、$t_e=1/240$ s 時
+$v\le 0.060\times240=14.4$ m/s;本文取巡航 $v=10$ m/s,留裕度。
+
+\paragraph{斜視(決賽區域外目標)。}
+自邊界內側以雲台俯仰 $\theta$ 斜視水平距離 $d$ 之目標,
+斜距 $r=\sqrt{h^2+d^2}$,像素尺寸按 $1/r$ 縮小:
+$d=300$ m 時指認圖僅 $1.7$--$1.8$ px(不可辨),
+車輛尚有 $\approx10$ px(可偵測、可分類大型車)。
+定位誤差放大見命題~\ref{prop:oblique}。
+
+%=====================================================================
+\section{任務模型與計分函數}
+\label{sec:model}
+%=====================================================================
+
+\subsection{初賽:期望首達時間最小化}
+
+規章初賽計分:「\textbf{正確辨識及定位乙個目標,並成功返航}即可進入排序;
+排名採\textbf{時間優先、精度次之}」。飛行展示時間 $T=10$ min。
+故初賽目標函數為
+\begin{equation}
+\min\ \mathbb{E}[T_{\mathrm{first}}]
+\quad\text{s.t.}\quad
+T_{\mathrm{first}}+\tau_{\mathrm{home}}+\Delta \le T,
+\label{eq:prelim-obj}
+\end{equation}
+其中 $T_{\mathrm{first}}$ 為自任務計時起至完成一個目標之辨識、鎖定與
+定位回報的時刻,$\tau_{\mathrm{home}}$ 為當前位置返航時間,
+$\Delta$ 為安全餘裕。精度只在同時間才比較,而本系統直下定位誤差
+(誤差預算約 $10$--$15$ m,見任務日報告~\cite{missionstory})
+遠小於 50 m 級距,故\textbf{時間就是唯一的優化軸}。
+
+\subsection{決賽:帶時間預算的收益路線(orienteering)}
+
+決賽計分(規章第 13 頁):
+\begin{equation}
+\mathrm{ID}_{\mathrm{total}}
+ = \sum_{i=1}^{N}\Big(\gamma_i+\frac{\gamma_i}{5}\,\varepsilon_i\Big),
+ \qquad N=10,\ \
+\gamma_i=\begin{cases}5,&\text{辨識成功}\\0,&\text{辨識失敗}\end{cases}
+\label{eq:idtotal}
+\end{equation}
+\begin{equation}
+\varepsilon_i=\begin{cases}
+10,& e_i\le 50\,\mathrm{m}\\ 8,& e_i\le 100\,\mathrm{m}\\
+ 6,& e_i\le 150\,\mathrm{m}\\ 4,& e_i\le 200\,\mathrm{m}\\
+ 2,& e_i\le 250\,\mathrm{m}\\ 0,&\text{其他}
+\end{cases}
+\end{equation}
+即每個成功目標貢獻 $5+\varepsilon_i \le 15$ 分,$\mathrm{ID}_{\max}=150$。
+挑戰組另有無 GNSS 導航分 $T_{\mathrm{total}}=\sum_j T_j R_j\le 90$
+($T_j$=該趟無 GNSS 飛行整分鐘數 $\times3$、$R_j$=返航成功指示);
+一般組總分即 $\mathrm{ID}_{\mathrm{total}}$。
+本專案走 GNSS 可用之一般組,以下以 $\mathrm{ID}_{\mathrm{total}}$ 為主,
+挑戰組差異僅在 \S\ref{sec:algo-final} 的多趟次外層迴圈
+(飛好飛滿 30 分鐘、每趟務必成功返航)。
+
+\subsection{期望效用}
+
+對候選目標 $i$(或含目標先驗之格胞),定義期望效用
+\begin{equation}
+u_i \;=\; P_{\mathrm{ID}}(i)\,\big(5+\mathbb{E}[\varepsilon_i]\big),
+\label{eq:utility}
+\end{equation}
+$P_{\mathrm{ID}}$ 由感測幾何(表~\ref{tab:sensor}、斜視像素)與
+偵測器對各車型之性能給出,$\mathbb{E}[\varepsilon]$ 由定位誤差模型給出。
+區域內直下觀測 $\mathbb{E}[\varepsilon]\approx10$;
+區域外 300 m 斜視誤差放大(命題~\ref{prop:oblique})後
+$\mathbb{E}[\varepsilon]\approx6$--$8$。
+
+%=====================================================================
+\section{三層字典序優先權模型}
+\label{sec:priority}
+%=====================================================================
+
+\begin{defn}[優先權層級]\label{def:priority}
+規劃器在任何決策點依下列字典序取捨(高層嚴格壓倒低層):
+\begin{itemize}
+\item[$L_0$] \textbf{安全與合規(硬限制)}:不出飛行區域邊界、
+  高度保持 $[61.0,121.9]$ m、返航保護(命題~\ref{prop:rth})、
+  電量保留 $\ge25\%$。違反 $L_0$ 之動作直接從動作集剔除
+  (規章:越界即終止該趟任務、不予計分)。
+\item[$L_1$] \textbf{期望得分}:最大化路線收集之 $\sum u_i$
+  (初賽退化為最大化「找到第一個目標」之機率流,見 \S\ref{sec:algo-prelim})。
+\item[$L_2$] \textbf{時間}:同 $L_1$ 值時取完成時間較短者
+  (規章初賽排名規則、決賽同分比總任務時間)。
+\end{itemize}
+\end{defn}
+
+\subsection{先驗機率地圖(格胞優先權)}
+
+把飛行區域分解為格胞(實作取 $W_{\mathrm{eff}}$ 寬條帶之分段)。
+格胞 $c$ 之先驗 $p_c$ 依情報加權:
+(i)規章明示目標區在西側 $\Rightarrow$ 西側紅區權重集中;
+(ii)車輛需可駛入 $\Rightarrow$ 硬鋪面、道路旁、開闊地權重高於
+田地/水面;(iii)決賽外推目標 $\Rightarrow$ 邊界外 300 m 帶另設
+斜視觀測站位。掃過而未發現時做貝氏更新:
+
+\begin{prop}[貝氏折減]\label{prop:bayes}
+設格胞含目標先驗 $p$,單次乾淨掃過之發現率(命中率)為 $1-\beta$
+($\beta$ 為漏檢率)。掃過未發現後之後驗為
+\begin{equation}
+p^{+} \;=\; \frac{p\,\beta}{1-p(1-\beta)}\;<\;p .
+\end{equation}
+\end{prop}
+\begin{proof}
+令 $A$=目標在此格,$D^c$=掃過未發現。
+$\Pr[D^c\mid A]=\beta$,$\Pr[D^c\mid A^c]=1$。由貝氏定理
+$p^{+}=\Pr[A\mid D^c]
+ = p\beta/(p\beta+(1-p))
+ = p\beta/(1-p(1-\beta))$。
+由 $\beta<1$ 知分子 $<p$、分母 $>p\beta$,故 $p^{+}<p$。
+\end{proof}
+
+\subsection{目標型別優先權(決賽)}
+
+以式~\eqref{eq:utility} 對三類目標、兩種幾何(區內直下/區外斜視)
+給出示例權重(依實測偵測性能調整):
+
+\begin{table}[H]
+\centering\small
+\caption{決賽目標型別之期望效用示例。斜視欄取邊界外 $d=300$ m、$h=100$ m
+(俯仰 $71.6^\circ$、斜距 316 m、車輛 $\approx10$ px)。}
+\begin{tabular}{lcccc}
+\toprule
+型別 & 幾何 & $P_{\mathrm{ID}}$ & $\mathbb{E}[\varepsilon]$ & 效用 $u$\\
+\midrule
+民用車+指認圖 & 區內直下 & 0.90 & 10 & \textbf{13.5}\\
+裝甲車氣模(大型、輪廓特殊) & 區內直下 & 0.85 & 10 & 12.8\\
+悍馬/吉普(迷彩) & 區內直下 & 0.75 & 10 & 11.3\\
+裝甲車氣模 & 區外斜視 & 0.60 & 7 & 7.2\\
+悍馬/吉普 & 區外斜視 & 0.45 & 7 & 5.4\\
+民用車+指認圖(圖僅 1.7 px,不可辨) & 區外斜視 & 0.15 & 7 & 1.8\\
+\bottomrule
+\end{tabular}
+\label{tab:typeutil}
+\end{table}
+
+直觀結論:\textbf{區內 7 個目標全部優先於區外 3 個};區外站位
+只在區內覆蓋完成、時間仍充裕時插入,且優先指向大型車型可能位置。
+
+%=====================================================================
+\section{演算法}
+\label{sec:algo}
+%=====================================================================
+
+\subsection{覆蓋分解}
+\label{sec:coverage}
+
+飛行區域(或其高先驗子區)沿長軸切成間距 $W_{\mathrm{eff}}=81$ m 之
+蛇行條帶;條帶再按巡邏方向分段成格胞,每格胞 $c$ 有
+掃描時間 $t_c$(長度$/v$)與先驗 $p_c$。條帶端點即轉彎,
+轉彎附加 $\tfrac{\pi}{2}W_{\mathrm{eff}}/v\approx13$ s。
+圖~\ref{fig:map} 紅區以此分解得 8 條帶、總路徑 $7.7$ km、
+全掃 $12.8$ min --- \textbf{大於 10 min 飛行展示時間},
+證明「無腦全掃」在初賽不可行,優先權排序是必要的。
+
+\subsection{初賽:PRIORITY-SWEEP}
+\label{sec:algo-prelim}
+
+\begin{algorithm}[H]
+\caption{PRIORITY-SWEEP(初賽:期望首達時間最小化)}
+\label{alg:prelim}
+\begin{algorithmic}[1]
+\Require 格胞集 $\{(p_c,t_c)\}$、位置 $x$、剩餘時間 $T_r$、餘裕 $\Delta$
+\Ensure 辨識+定位乙個目標並返航
+\State $T_{\mathrm{abort}} \gets T - \max_c \tau(c,H) - \Delta$
+  \Comment{最遲放棄搜索時刻}
+\While{$t < T_{\mathrm{abort}}$ 且 存在未掃格胞}
+  \State $c^\ast \gets \arg\max_c\; p_c \,/\, (\tau(x,c)+t_c)$
+    \Comment{$L_1$:含趕路成本之 $p/t$ 指標}
+  \If{$t+\tau(x,c^\ast)+t_{c^\ast}+\tau(c^\ast,H)+\Delta > T$}
+     \State 剔除 $c^\ast$ 後重選;若皆不可行 \textbf{break}
+     \Comment{$L_0$:返航保護}
+  \EndIf
+  \State 蛇行掃描 $c^\ast$(雲台保持直下 $-90^\circ$)
+  \If{追蹤器鎖定(連續 $N$ 幀確認之標記在車)}
+     \State 懸停 $t_{\mathrm{svc}}\approx5$ s 取定位中位數,MAVLink 回報,
+       換算 TWD97 \State \Return 直線返航 $H$
+  \EndIf
+  \State $p_{c^\ast} \gets$ 命題~\ref{prop:bayes} 更新;$x \gets c^\ast$ 出口
+\EndWhile
+\State \Return 直線返航 $H$ \Comment{未鎖定也必須成功返航才有排序資格}
+\end{algorithmic}
+\end{algorithm}
+
+以 $v=10$ m/s、最遠格胞在西端($\max\tau_{\mathrm{home}}\approx
+1350\,\mathrm{m}/v=2.2$ min)、$\Delta=0.5$ min 計,
+$T_{\mathrm{abort}}\approx 7.3$ min。
+若 3 輛車在紅區均勻分布,由命題~\ref{prop:orderstat},
+期望只需掃 $1/4$ 面積即遇到第一輛:
+進場 $0.7$ + 期望搜索 $0.25\times12.8=3.2$ + 鎖定 $0.1$ +
+返航 $\approx1.5$ $\Rightarrow$ \textbf{期望任務時間 $\approx5.5$ min},
+在 10 min 窗內且留有 $P_{95}$ 裕度。
+
+\subsection{決賽:PC-OP-RH(收益導向 + 滾動視野)}
+\label{sec:algo-final}
+
+\begin{algorithm}[H]
+\caption{PC-OP-RH(決賽:預算 $T$ 內最大化期望得分,多趟次)}
+\label{alg:final}
+\begin{algorithmic}[1]
+\Require 決賽前一日公告之飛行區域 $\mathcal{P}$、先驗地圖、
+  觀測站位集 $\mathcal{V}$(區內格胞 $\cup$ 邊界斜視站)、$T=30$ min
+\While{剩餘展示時間 $\ge$ 最小趟次時間}
+  \State 路線 $R \gets [H, H]$
+  \Repeat \Comment{貪婪插入}
+    \State 對每個未入路線站位 $v$、每個插入位置 $k$:
+      $\rho(v,k) \gets \Delta u_v / \Delta t(v,k)$
+    \State 取 $\rho$ 最大且插入後仍滿足
+      $\mathrm{len}(R)/v + \sum t_{\mathrm{svc}} \le T_r-\Delta$ 者插入
+  \Until{無可行插入}
+  \State 2-opt / Or-opt 消去交叉、縮短 $\mathrm{len}(R)$
+    \Comment{$L_2$:同分縮時}
+  \State 依 $R$ 飛行;每完成一段:
+  \State \quad 掃過格胞依命題~\ref{prop:bayes} 折減 $p$;
+     確認之目標 $u\gets0$ 並回報(WGS84$\to$TWD97)
+  \State \quad 若事件(新候選、目標確認、風速/電量變化)
+     $\Rightarrow$ 以當前位置為起點\textbf{重新規劃}(滾動視野)
+  \State 返航降落起降區;換電池則開下一趟
+\EndWhile
+\end{algorithmic}
+\end{algorithm}
+
+兩層策略(30 min 預算下建議):
+\textbf{第一層}以 $h=100$--$122$ m 高速普查(掃幅 $232$ m、
+有效 $162$ m,覆蓋率 $1620\ \mathrm{m^2/s}$,掃 $0.95\ \mathrm{km^2}$
+區內約 $10$ min)只偵測「車輛」候選;
+\textbf{第二層}把候選當站位,按表~\ref{tab:typeutil} 效用排序,
+降到 $61$--$65$ m 逐一直下確認指認圖/車型並定位
+(每站 $\approx40$ s 含趕路)。10 個候選約 $7$ min,
+總計 $\approx17$ min $<30$ min,剩餘時間插入邊界斜視站位
+攻區外 3 目標。挑戰組同架構,外層趟次以「飛滿分鐘數」為次要目標
+($T_j\times R_j$ 項),故每趟寧可提早 1 分鐘返航確保 $R_j=1$。
+
+\subsection{返航保護(所有模式共用)}
+
+任何時刻只允許執行動作 $a$(飛往站位並服務),若
+\begin{equation}
+t + \tau(x, a) + t_{\mathrm{svc}}(a) + \tau(a, H) + \Delta \;\le\; T,
+\label{eq:rth}
+\end{equation}
+否則強制切換「直線返航 $H$」。$\Delta$ 吸收風、定位誤差與
+規章「空中回到起降區即算成功返航」的判定裕度。
+
+\subsection{與機上系統之介面}
+
+規劃輸出為 Mission Planner 可直接載入之航點檔(QGC WPL 110):
+蛇行條帶端點 + 高度 + 巡航速度;機上 \texttt{uav-target-locator}
+管線(偵測$\to$確認$\to$追蹤$\to$定位$\to$回報)完全不變。
+兩點紀律:(1)掃描全程雲台保持配置之直下掃描姿態
+(\texttt{gimbal.scan\_pitch\_deg}$=-90$),因為 ROI 鎖定期間
+實際角度未知、定位會被門控為 IDLE(設計見 CLAUDE.md);
+(2)回報座標為 WGS84,\textbf{繳交前依 \S\ref{sec:twd97} 轉 TWD97}。
+
+%=====================================================================
+\section{理論性質與證明}
+\label{sec:theory}
+%=====================================================================
+
+\begin{lem}[$p/t$ 指標之最適性;交換論證]\label{lem:index}
+設互斥格胞 $c_1,\dots,c_n$ 含唯一目標,$\sum p_i \le 1$,
+掃描時間 $t_i$,轉場時間可忽略。任一掃描順序 $\sigma$ 之期望首達時間為
+\[
+\mathbb{E}[T_{\mathrm{first}}(\sigma)]
+ = \sum_{k} p_{\sigma(k)}\Big(\sum_{l<k} t_{\sigma(l)} + \tfrac{1}{2}t_{\sigma(k)}\Big).
+\]
+按 $p_i/t_i$ 遞減排序為最適順序。
+\end{lem}
+\begin{proof}
+取順序中相鄰兩格 $i$(前)、$j$(後),交換兩者只影響此二項:
+交換前為 $p_i(E+\tfrac{t_i}{2})+p_j(E+t_i+\tfrac{t_j}{2})$,
+交換後為 $p_j(E+\tfrac{t_j}{2})+p_i(E+t_j+\tfrac{t_i}{2})$,
+其中 $E$ 為兩格之前的累積時間。兩式相減得
+\[
+\mathbb{E}_{\mathrm{swap}}-\mathbb{E}_{\mathrm{orig}}
+ = p_i t_j - p_j t_i .
+\]
+故當 $p_j/t_j > p_i/t_i$ 時交換嚴格變好。若存在任一相鄰逆序
+(前者指標小於後者),交換可改進;反覆交換(冒泡)收斂於
+$p/t$ 遞減之順序,且任何最適順序必無相鄰逆序,即為該排序。
+\end{proof}
+
+含轉場時間時問題成為期望搜索時間之路線問題(NP-hard),
+演算法~\ref{alg:prelim} 以 $p_c/(\tau(x,c)+t_c)$ 作滾動貪婪近似,
+並以 2-opt 消除明顯繞路;引理保證在轉場可忽略的同條帶內
+排序方向正確。
+
+\begin{prop}[多目標的免費加速]\label{prop:orderstat}
+若 $k$ 個目標之位置在掃描進度 $[0,1]$ 上獨立均勻分布,
+則首個目標出現前需掃過之進度期望為 $\mathbb{E}[U_{(1)}]=\dfrac{1}{k+1}$。
+\end{prop}
+\begin{proof}
+$\Pr[U_{(1)}>x]=(1-x)^k$,故
+$\mathbb{E}[U_{(1)}]=\int_0^1 (1-x)^k\,dx = \frac{1}{k+1}$。
+\end{proof}
+初賽 $k=3$:期望掃 $25\%$ 面積即得首個目標 --- 這就是
+\S\ref{sec:algo-prelim} 期望任務時間 $5.5$ min 的來源。
+
+\begin{prop}[覆蓋效用之單調次模性]\label{prop:submod}
+令站位集合 $S\subseteq\mathcal{V}$ 之效用
+$f(S)=\sum_c w_c\,\Pr[\text{$c$ 被 $S$ 至少一站覆蓋}]$
+($w_c\ge0$ 為格胞期望分值)。$f$ 單調且次模。
+\end{prop}
+\begin{proof}
+各站位對格胞 $c$ 之覆蓋為獨立事件,記漏檢率 $\beta_{v,c}$,則
+$f(S)=\sum_c w_c\big(1-\prod_{v\in S}\beta_{v,c}\big)$。
+單調:加入 $v'$ 使每個乘積項乘上 $\beta_{v',c}\le1$,$f$ 不減。
+次模:對 $A\subseteq B$、$v'\notin B$,
+\[
+f(A\cup\{v'\})-f(A) = \sum_c w_c(1-\beta_{v',c})\prod_{v\in A}\beta_{v,c}
+\;\ge\; \sum_c w_c(1-\beta_{v',c})\prod_{v\in B}\beta_{v,c}
+= f(B\cup\{v'\})-f(B),
+\]
+因 $\prod_{v\in A}\beta_{v,c}\ge\prod_{v\in B}\beta_{v,c}$。
+\end{proof}
+
+\begin{thm}[近似保證(引用)]\label{thm:approx}
+預算限制下最大化單調次模函數,取「效益密度貪婪」與
+「最佳單站」兩解之較優者,可達 $\frac{1}{2}(1-1/e)\cdot\mathrm{OPT}$
+\cite{kmn99};含路徑(orienteering)版本存在
+$O(\log \mathrm{OPT})$ 近似之遞迴貪婪 \cite{chekuri05}。
+\end{thm}
+演算法~\ref{alg:final} 之貪婪插入即效益密度貪婪之路線化,
+另以滾動視野吸收貝氏更新;其單步品質由
+命題~\ref{prop:submod} + 定理~\ref{thm:approx} 背書。
+
+\begin{prop}[返航保護不變式]\label{prop:rth}
+設每個決策點僅執行滿足式~\eqref{eq:rth} 之動作,且
+「直線返航」動作恆可行、其耗時為 $\tau(x,H)$。
+則無人機必於時刻 $T$ 前回到起降區。
+\end{prop}
+\begin{proof}
+對決策點歸納。不變式 $I(t)$:$t+\tau(x(t),H)+\Delta\le T$。
+初始在 $H$,顯然成立。若執行動作 $a$,由式~\eqref{eq:rth},
+動作結束時刻 $t'=t+\tau(x,a)+t_{\mathrm{svc}}$ 滿足
+$t'+\tau(a,H)+\Delta\le T$,即 $I(t')$ 成立。
+若無動作滿足式~\eqref{eq:rth},則切換直線返航,由 $I(t)$
+知抵達時刻 $\le T-\Delta<T$。歸納完成;$\Delta>0$ 吸收
+$\tau$ 估計之風致誤差。
+\end{proof}
+
+\begin{prop}[斜視誤差放大]\label{prop:oblique}
+直下高度 $h$、俯仰 $\theta$(自鉛垂線起算)斜視時,
+地面水平距離 $d=h\tan\theta$,對角度誤差之敏感度為
+\[
+\frac{\partial d}{\partial \theta} = \frac{h}{\cos^2\theta}.
+\]
+\end{prop}
+\begin{proof}
+對 $d=h\tan\theta$ 微分即得。
+\end{proof}
+$h=100$ m、$d=300$ m($\theta=71.6^\circ$)時
+$\partial d/\partial\theta\approx1006$ m/rad:每 $0.5^\circ$
+姿態/雲台角誤差即 $8.7$ m 地面誤差,且雲台為開環無回授,
+商用姿態估計 $1^\circ$--$2^\circ$ 誤差即 $17$--$35$ m
+--- 這是表~\ref{tab:typeutil} 將區外 $\mathbb{E}[\varepsilon]$
+下調至 $7$ 左右之依據;區內直下($\theta\approx0$)敏感度僅
+$h=100$ m/rad,同樣誤差只造成 $1$--$3$ m。
+
+%=====================================================================
+\section{數值示例}
+\label{sec:numbers}
+%=====================================================================
+
+\subsection{初賽:四區塊優先權示例}
+
+將紅區(取 $850\times600$ m)沿東西向切為等寬四塊
+$B_1..B_4$(西$\to$東),每塊 8 條帶、掃描 $4.32$ min。
+先驗依「可駛入性 + 靠近進出動線」示例配置(現場可依目視即時修正):
+
+\begin{table}[H]
+\centering\small
+\caption{區塊優先權表與貪婪順序。$\mathbb{E}[T_{\mathrm{first}}]$
+依引理~\ref{lem:index} 之公式計算(單目標、忽略轉場)。}
+\begin{tabular}{lcccc}
+\toprule
+區塊 & 先驗 $p$ & $t$ (min) & 指標 $p/t$ (min$^{-1}$) & 貪婪次序\\
+\midrule
+$B_1$(最西) & 0.18 & 4.32 & 0.042 & 3\\
+$B_2$ & \textbf{0.34} & 4.32 & \textbf{0.079} & \textbf{1}\\
+$B_3$ & 0.30 & 4.32 & 0.069 & 2\\
+$B_4$(最東) & 0.18 & 4.32 & 0.042 & 4\\
+\midrule
+\multicolumn{5}{l}{naive 西$\to$東順序:$\mathbb{E}[T_{\mathrm{first}}]=8.55$ min;
+優先權順序 $B_2\,B_3\,B_1\,B_4$:$\mathbf{7.34}$ min($-14\%$)}\\
+\bottomrule
+\end{tabular}
+\label{tab:blocks}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[x=1.6cm,y=1.1cm]
+  \foreach \i/\p/\o in {0/0.18/3, 1/0.34/1, 2/0.30/2, 3/0.18/4}{
+    \pgfmathsetmacro{\shade}{18+\p*120}
+    \draw[fill=red!\shade] (\i,0) rectangle ++(1,2);
+    \node at (\i+0.5,1.35) {$B_{\the\numexpr\i+1}$};
+    \node[font=\footnotesize] at (\i+0.5,0.85) {$p=\p$};
+    \node[font=\footnotesize, white, fill=black!70, rounded corners=1pt,
+      inner sep=1.4pt] at (\i+0.5,0.35) {次序 \o};}
+  \draw[arr, blue!60!black] (4.35,1.0) -- node[lbl, above]{自起降區進場} (4.05,1.0);
+  \node[lbl, anchor=west] at (-0.02,-0.35) {西};
+  \node[lbl, anchor=east] at (4.02,-0.35) {東};
+\end{tikzpicture}
+\caption{紅區四區塊之先驗與貪婪訪問次序(顏色深度 $\propto p$)。
+進場自東側起降區,而貪婪首選 $B_2$:高指標壓倒「順路」直覺;
+若把轉場計入指標 $p/(\tau+t)$,鄰接轉場僅 $\approx0.4$ min,結論不變。}
+\label{fig:blocks}
+\end{figure}
+
+\subsection{初賽時間預算}
+
+\begin{table}[H]
+\centering\small
+\caption{初賽任務時間預算($v=10$ m/s、$h=61$ m)。}
+\begin{tabular}{lrl}
+\toprule
+項目 & 時間 & 備註\\
+\midrule
+進場(起降區$\to$紅區東緣) & 0.7 min & $\approx400$ m\\
+期望搜索(命題~\ref{prop:orderstat},$k=3$) & 3.2 min & $0.25\times12.8$ min\\
+鎖定 + 回報 & 0.1 min & 追蹤 $N$ 幀 + 懸停中位數\\
+返航(紅區中段$\to$起降區) & 1.5 min & $\approx900$ m\\
+\midrule
+期望合計 & \textbf{5.5 min} & 10 min 窗內,裕度 4.5 min\\
+最遲放棄搜索 $T_{\mathrm{abort}}$ & 7.3 min & 式~\eqref{eq:rth},$\Delta=0.5$ min\\
+\bottomrule
+\end{tabular}
+\label{tab:budget}
+\end{table}
+
+\subsection{決賽:兩層策略之吞吐量}
+
+普查層 $h=122$ m:覆蓋率 $162\ \mathrm{m}\times10\ \mathrm{m/s}
+=1620\ \mathrm{m^2/s}$,掃 $0.95\ \mathrm{km^2}$ 級區域
+$\approx10$ min(僅偵測車輛,$25$ px 充分)。
+確認層 $h=61$--$65$ m:每候選 $\approx40$ s(趕路 + 懸停確認指認圖)。
+$10$ 個候選 $\approx7$ min。合計 $\approx17$ min,
+30 min 預算內尚餘 $>10$ min 給區外斜視站位與重訪。
+對照:單層 $61$ m 全掃同區域需 $19.5$ min 且無候選重訪彈性;
+而 5 km 圓盤全域 $78.5\ \mathrm{km^2}$ 全掃需 $27$ h ---
+先驗地圖與優先權不是優化,是可行性的前提。
+
+%=====================================================================
+\section{結論與賽前核對清單}
+%=====================================================================
+
+\begin{itemize}
+\item 場地座標三源一致(規章、OSM、官方地址);規劃一律用 TWD97,
+  轉換已以規章樣本點驗證($0.41$ m)。
+\item 作業高度帶 $61$--$67$ m(指認圖 $\ge8$ px)、條帶間距 $81$ m、
+  巡航 $10$ m/s、$T_{\mathrm{abort}}=7.3$ min。
+\item 初賽:演算法~\ref{alg:prelim},期望 $5.5$ min 完賽;
+  決賽:演算法~\ref{alg:final} 兩層策略,區內 7 目標優先。
+\item 決賽飛行區域前一日公告 $\Rightarrow$ 規劃器全部參數化
+  (多邊形、先驗、站位),當晚重跑即可出航線檔。
+\item 待辦:以實拍標定值取代標稱 HFOV;紅區實界與先驗
+  依現場公告/目視修正;偵測器對悍馬/裝甲類之 $P_{\mathrm{ID}}$
+  需增訓量測(目前僅民用車+紅 X 有實測)。
+\end{itemize}
+
+%=====================================================================
+\begin{thebibliography}{9}
+\bibitem{rulebook} 國家科學及技術委員會,
+《總統盃無人機競賽「無人機關鍵技術挑戰賽」規章》,中華民國 115 年 5 月 29 日。
+\bibitem{osm} OpenStreetMap Nominatim,查詢「亞洲無人機AI創新應用研發中心」,
+\url{https://nominatim.openstreetmap.org/}(擷取於 2026-07-05):
+$(23.4506680, 120.2870651)$。
+\bibitem{spacechiayi} 亞洲無人機AI創新應用研發中心官方網站,
+\url{https://spacechiayi.tw/}。
+\bibitem{wiki} 維基百科:亞洲無人機AI創新應用研發中心,
+\href{https://zh.wikipedia.org/zh-tw/%E4%BA%9E%E6%B4%B2%E7%84%A1%E4%BA%BA%E6%A9%9FAI%E5%89%B5%E6%96%B0%E6%87%89%E7%94%A8%E7%A0%94%E7%99%BC%E4%B8%AD%E5%BF%83}{zh.wikipedia.org(條目:亞洲無人機AI創新應用研發中心)}。
+\bibitem{missionstory} uav-target-locator 專案,
+《機載目標地理定位系統:比賽日圖解全紀錄》(mission-story-zh.pdf),2026 年 7 月。
+\bibitem{koopman} B.~O. Koopman, \emph{Search and Screening},
+OEG Report No.~56, 1946.
+\bibitem{kmn99} S.~Khuller, A.~Moss, J.~Naor,
+``The budgeted maximum coverage problem,''
+\emph{Information Processing Letters} 70(1):39--45, 1999.
+\bibitem{chekuri05} C.~Chekuri, M.~P\'al,
+``A recursive greedy algorithm for walks in directed graphs,''
+\emph{Proc.\ IEEE FOCS}, 2005.
+\bibitem{golden87} B.~Golden, L.~Levy, R.~Vohra,
+``The orienteering problem,''
+\emph{Naval Research Logistics} 34(3):307--318, 1987.
+\bibitem{choset01} H.~Choset,
+``Coverage for robotics --- a survey of recent results,''
+\emph{Annals of Mathematics and Artificial Intelligence} 31:113--126, 2001.
+\end{thebibliography}
+
+\end{document}

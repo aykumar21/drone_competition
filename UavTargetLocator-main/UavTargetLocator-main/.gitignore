@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+calib_images/
+gopro_intrinsics.json
+.venv/
+
+# local agent instructions
+CLAUDE.md
+
+# analysis outputs
+srt_locate_out/
+graphify-out/
+.codebase-memory/

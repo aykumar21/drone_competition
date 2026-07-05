@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+.pipcache/
+
+# Large local data (not for GitHub)
+runs/
+uploads/
+dataset/
+dataset_manual/
+dataset_marker/
+testing_dataset/
+
+# Model weights & TensorRT engines
+*.pt
+*.engine
+*.onnx
+*.trt
+
+# Video / imagery dumps
+*.mp4
+*.mov
+*.avi
+*.mkv
+*.MP4
+*.srt
+*.SRT
+
+# OS / editor
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Secrets
+.env
+*.pem
+gopro_intrinsics.json

@@ -1,0 +1,41 @@
+# uav-target-locator configuration. Copy to config.yaml and edit for your rig.
+
+# Video source: V4L2 device (int index or /dev/videoN, e.g. an HDMI->USB capture card),
+# a stream URL (rtsp://, udp:// from GoPro Webcam mode), or a GStreamer pipeline (contains "!").
+source: 0
+
+model: /mnt/8tb_hdd2/johnson/uav-yolo-detection/runs/detect/rtdetr_v5/weights/best.pt   # .pt (dev) or .engine (Orin)
+device: "0"            # CUDA index, or "cpu"
+conf: 0.25
+imgsz: 1280            # keep high: the marker is a small object
+
+# GoPro calibration is REQUIRED (large barrel distortion). Produce with calibrate/.
+intrinsics_json: gopro_intrinsics.json
+hfov_deg: null         # coarse pinhole fallback ONLY if intrinsics_json is empty (discouraged for GoPro)
+camera_to_body_yaw_offset_deg: 0.0   # GoPro yaw mounting offset vs the airframe nose
+
+telemetry: mavlink     # none | static | mavlink
+mavlink_url: /dev/ttyTHS0,57600   # ArduPilot serial on the Orin, or udpin:0.0.0.0:14550 via mavlink-router
+telemetry_timeout_s: 3.0
+static: {lat: 25.033964, lon: 121.564468, agl: 90.0, heading: 0.0}   # bench-only
+
+confirm: {min_containment: 0.80, min_marker_conf: 0.30, min_car_conf: 0.25}
+track: {confirm_frames: 3, max_misses: 5}
+
+target_mavlink: true
+target_send_hz: 2.0
+
+web: {enabled: true, host: 0.0.0.0, port: 8010, jpeg_quality: 80}
+
+# Optional: FC-controlled gimbal (e.g. Tarot T-3D VI wired to an ArduPilot servo output).
+# Leave disabled unless you have a gimbal ArduPilot can command. See docs/gimbal.md.
+gimbal:
+  enabled: false
+  protocol: manager        # manager (DO_GIMBAL_MANAGER_PITCHYAW) | mount (legacy DO_MOUNT_CONTROL)
+  scan_pitch_deg: -90.0    # scanning pitch fed to BOTH the gimbal command and the geolocation
+                           # geometry; -90 = nadir. Oblique scanning: e.g. -60 (error radius grows).
+                           # Legacy key nadir_pitch_deg is still accepted.
+  scan_yaw_deg: 0.0        # scan yaw relative to the drone nose (positive = right); fed to BOTH
+                           # the gimbal command and the geolocation geometry.
+  scan_roll_deg: 0.0       # only commandable with protocol: mount (manager has no roll field;
+                           # manager + non-zero roll fails at startup). Open loop, like pitch/yaw.

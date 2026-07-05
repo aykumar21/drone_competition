@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "uav-target-locator"
+version = "0.1.0"
+description = "Onboard target geolocation: GoPro + Jetson Orin + ArduPilot; confirm marker-on-car and report GPS to Mission Planner over MAVLink."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "ultralytics>=8.3.0",
+  "opencv-python>=4.9.0",
+  "numpy>=1.26",
+  "pymavlink>=2.4",
+  "pyyaml>=6.0",
+  "fastapi>=0.110",
+  "uvicorn[standard]>=0.29",
+]
+
+[project.scripts]
+uav-target-locator = "uav_target_locator.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]   # "." so the top-level calibrate/ package imports in tests

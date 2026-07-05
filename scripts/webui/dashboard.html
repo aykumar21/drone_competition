@@ -1,0 +1,617 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ESL Lab (CCU) Team // AERIAL MARKER TARGET</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+  :root{
+    --bg:#05080a; --bg2:#0a0f13; --panel:#0b1216; --panel2:#0e181d;
+    --grid:#12232a; --line:#123b3a;
+    --teal:#1de9b6; --teal-dim:#0f7a68; --green:#3dff9a; --amber:#ffb547;
+    --red:#ff3b5c; --blue:#38b6ff; --muted:#6f8a90; --text:#cfefe9;
+    --glow:0 0 6px rgba(29,233,182,.55);
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--text);
+    font-family:"DejaVu Sans Mono","Roboto Mono",Consolas,Menlo,monospace;
+    font-size:13px;letter-spacing:.4px;overflow:hidden;}
+  body::before{content:"";position:fixed;inset:0;pointer-events:none;z-index:9999;
+    background:repeating-linear-gradient(0deg,rgba(0,0,0,0) 0px,rgba(0,0,0,0) 2px,
+      rgba(0,20,18,.16) 3px,rgba(0,0,0,0) 4px);mix-blend-mode:overlay;}
+  .app{display:flex;flex-direction:column;height:100vh;}
+
+  /* top bar */
+  header{display:flex;align-items:center;gap:18px;padding:8px 16px;
+    background:linear-gradient(90deg,#07100f,#0a1a18 40%,#07100f);
+    border-bottom:1px solid var(--line);}
+  .brand{display:flex;align-items:center;gap:12px;}
+  .logo{width:30px;height:30px;border:2px solid var(--teal);border-radius:50%;
+    position:relative;box-shadow:var(--glow);}
+  .logo::before,.logo::after{content:"";position:absolute;background:var(--teal);}
+  .logo::before{left:50%;top:2px;bottom:2px;width:1px;transform:translateX(-50%);}
+  .logo::after{top:50%;left:2px;right:2px;height:1px;transform:translateY(-50%);}
+  .title b{color:var(--teal);letter-spacing:1px;text-shadow:var(--glow);font-size:15px;white-space:nowrap;}
+  .title span{color:var(--muted);font-size:10px;letter-spacing:3px;display:block;}
+  header .spacer{flex:1}
+  .clock{color:var(--amber);font-size:13px;text-align:right}
+  .clock small{color:var(--muted);display:block;font-size:9px;letter-spacing:2px}
+  .sysbadge{display:flex;align-items:center;gap:8px;padding:5px 12px;border:1px solid var(--line);
+    background:var(--panel);border-radius:3px}
+  .dot{width:9px;height:9px;border-radius:50%;background:var(--muted);box-shadow:0 0 6px currentColor}
+  .dot.live{background:var(--green);color:var(--green);animation:pulse 1.1s infinite}
+  .dot.warn{background:var(--amber);color:var(--amber)}
+  .dot.err{background:var(--red);color:var(--red)}
+  @keyframes pulse{0%,100%{opacity:1}50%{opacity:.25}}
+
+  main{flex:1;display:grid;grid-template-columns:1fr 400px;gap:10px;padding:10px;overflow:hidden}
+
+  /* video stage */
+  .stage{position:relative;background:#000;border:1px solid var(--line);
+    border-radius:4px;overflow:hidden;display:flex;align-items:center;justify-content:center}
+  .stage img{width:100%;height:100%;object-fit:contain;display:block}
+  .hud{position:absolute;inset:0;pointer-events:none}
+  .corner{position:absolute;width:34px;height:34px;border:2px solid var(--teal);opacity:.8;
+    filter:drop-shadow(0 0 3px rgba(29,233,182,.6))}
+  .corner.tl{top:10px;left:10px;border-right:none;border-bottom:none}
+  .corner.tr{top:10px;right:10px;border-left:none;border-bottom:none}
+  .corner.bl{bottom:10px;left:10px;border-right:none;border-top:none}
+  .corner.br{bottom:10px;right:10px;border-left:none;border-top:none}
+  .cross{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);
+    width:80px;height:80px;opacity:.35}
+  .cross::before,.cross::after{content:"";position:absolute;background:var(--teal)}
+  .cross::before{left:50%;top:0;bottom:0;width:1px;transform:translateX(-50%)}
+  .cross::after{top:50%;left:0;right:0;height:1px;transform:translateY(-50%)}
+  .rec{position:absolute;top:16px;left:56px;display:flex;align-items:center;gap:7px;
+    color:var(--red);font-size:11px;letter-spacing:2px}
+  .rec .dot{background:var(--red);color:var(--red);animation:pulse .9s infinite}
+  .feedtag{position:absolute;bottom:16px;left:56px;color:var(--teal);font-size:11px;
+    letter-spacing:2px;background:rgba(0,0,0,.35);padding:2px 8px;border:1px solid var(--line)}
+  .scan{position:absolute;left:0;right:0;height:60px;pointer-events:none;
+    background:linear-gradient(180deg,rgba(29,233,182,0),rgba(29,233,182,.10),rgba(29,233,182,0));
+    animation:scan 5.5s linear infinite}
+  @keyframes scan{0%{top:-60px}100%{top:100%}}
+
+  /* right dashboard */
+  .side{overflow-y:auto;display:flex;flex-direction:column;gap:10px;padding-right:2px}
+  .side::-webkit-scrollbar{width:8px}
+  .side::-webkit-scrollbar-thumb{background:var(--teal-dim);border-radius:4px}
+  .card{background:linear-gradient(180deg,var(--panel),var(--bg2));
+    border:1px solid var(--line);border-radius:4px;padding:10px 12px;position:relative}
+  .card>h3{margin:0 0 9px;font-size:10px;letter-spacing:3px;color:var(--teal);
+    display:flex;align-items:center;gap:8px;text-transform:uppercase}
+  .card>h3::before{content:"";width:6px;height:6px;background:var(--teal);
+    box-shadow:var(--glow);transform:rotate(45deg)}
+  .card>h3 .tag{margin-left:auto;color:var(--muted);letter-spacing:1px;font-size:9px}
+
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  .grid3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px}
+  .metric{background:var(--panel2);border:1px solid #0d2b2b;border-radius:3px;
+    padding:7px 9px}
+  .metric .k{color:var(--muted);font-size:9px;letter-spacing:1.5px}
+  .metric .v{color:var(--text);font-size:16px;margin-top:2px}
+  .metric .v.big{font-size:19px;color:var(--green)}
+  .metric .v.amber{color:var(--amber)}
+  .metric .v small{font-size:10px;color:var(--muted)}
+
+  /* tactical map */
+  #map{height:230px;width:100%;border:1px solid #0d2b2b;border-radius:3px;
+    background:#04100e;filter:saturate(.7) brightness(.85) hue-rotate(120deg)}
+  .leaflet-container{background:#04100e;font-family:inherit}
+  .maplegend{display:flex;gap:14px;margin-top:7px;font-size:9px;letter-spacing:1px;color:var(--muted)}
+  .maplegend i{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:5px;vertical-align:middle}
+  .maplegend .d{background:var(--teal);box-shadow:var(--glow)}
+  .maplegend .t{background:var(--red)}
+  .maplegend .p{width:14px;height:2px;border-radius:0;background:var(--teal)}
+  .mapwait{color:var(--muted);text-align:center;padding:10px;font-size:10px;letter-spacing:1px}
+
+  .gpsbox{background:#071614;border:1px solid var(--teal-dim);border-radius:3px;
+    padding:9px;text-align:center}
+  .gpsbox .coord{font-size:17px;color:var(--teal);text-shadow:var(--glow);letter-spacing:0.5px;line-height:1.35}
+  .gpsbox .sub{color:var(--muted);font-size:10px;margin-top:4px}
+
+  /* controls */
+  .btns{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  button,.filelbl{font-family:inherit;cursor:pointer;border-radius:3px;
+    border:1px solid var(--teal-dim);background:#08201c;color:var(--teal);
+    padding:10px 8px;font-size:11px;letter-spacing:1.5px;text-align:center;
+    transition:.15s;text-transform:uppercase}
+  button:hover,.filelbl:hover{background:#0d3630;box-shadow:var(--glow);color:#eafff9}
+  button.stop{border-color:#6a1f2c;background:#22090e;color:var(--red)}
+  button.stop:hover{background:#3a0e17;box-shadow:0 0 6px rgba(255,59,92,.5)}
+  button:disabled{opacity:.4;cursor:not-allowed;box-shadow:none}
+  .filelbl{grid-column:1/3;display:block}
+  .filelbl.srt{border-color:#7a5a12;background:#1c1405;color:var(--amber)}
+  .filelbl.srt.on{border-color:var(--amber);background:#2a1f06;box-shadow:0 0 6px rgba(255,181,71,.4)}
+  .filelbl.srt:hover{background:#241a06;color:#ffd98a}
+  .srtinfo{margin-top:8px;font-size:10px;letter-spacing:1px;color:var(--muted)}
+  .srtinfo.on{color:var(--amber)}
+  .uprog{display:none;margin-top:9px}
+  .uprow{display:flex;justify-content:space-between;font-size:10px;letter-spacing:1px;
+    color:var(--teal);margin-bottom:4px}
+  .uprow #upct{color:var(--amber)}
+  .ubar{height:9px;background:#061512;border:1px solid #0d2b2b;border-radius:4px;overflow:hidden}
+  .ubar>i{display:block;height:100%;width:0;transition:width .12s;
+    background:linear-gradient(90deg,var(--teal-dim),var(--teal));box-shadow:var(--glow)}
+  input[type=file]{display:none}
+  .adv{margin-top:9px}
+  .adv summary{cursor:pointer;color:var(--muted);font-size:10px;letter-spacing:2px;
+    list-style:none;user-select:none}
+  .adv summary::before{content:"\25B8 ";color:var(--teal)}
+  .adv[open] summary::before{content:"\25BE "}
+  .field{display:flex;align-items:center;justify-content:space-between;margin-top:7px;gap:8px}
+  .field label{color:var(--muted);font-size:10px;letter-spacing:1px}
+  .field input{width:120px;background:#061512;border:1px solid #0d2b2b;color:var(--teal);
+    padding:5px 7px;border-radius:3px;font-family:inherit;font-size:11px}
+  .chk{display:flex;align-items:center;gap:6px;color:var(--muted);font-size:10px}
+
+  /* detection list */
+  .dets{max-height:180px;overflow-y:auto;display:flex;flex-direction:column;gap:5px}
+  .dets::-webkit-scrollbar{width:6px}
+  .dets::-webkit-scrollbar-thumb{background:var(--teal-dim);border-radius:3px}
+  .det{display:flex;align-items:center;gap:8px;padding:5px 8px;border-radius:3px;
+    background:var(--panel2);border-left:3px solid var(--green);font-size:11px}
+  .det.mk{border-left-color:var(--red)}
+  .det .id{color:var(--muted);width:34px}
+  .det .cf{color:var(--text)}
+  .det .badge{margin-left:auto;font-size:9px;padding:1px 6px;border-radius:2px;letter-spacing:1px}
+  .det .badge.hit{background:#2a0d13;color:var(--red);border:1px solid #6a1f2c}
+  .det .badge.clr{background:#0a2018;color:var(--green);border:1px solid #16513c}
+  .empty{color:var(--muted);text-align:center;padding:14px;font-size:10px;letter-spacing:2px}
+
+  /* progress + log */
+  .bar{height:8px;background:#061512;border:1px solid #0d2b2b;border-radius:4px;overflow:hidden;margin-top:8px}
+  .bar>i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--teal-dim),var(--teal));
+    box-shadow:var(--glow);transition:width .3s}
+  .out{color:var(--amber);font-size:11px;word-break:break-all;margin-top:6px}
+  .dl{margin-top:8px;display:flex;gap:7px;flex-wrap:wrap}
+  .dl a{color:var(--teal);text-decoration:none;font-size:10px;letter-spacing:1px;
+    border:1px solid var(--teal-dim);background:#08201c;padding:4px 9px;border-radius:3px}
+  .dl a:hover{background:#0d3630;box-shadow:var(--glow)}
+  .log{height:82px;overflow-y:auto;background:#040b0a;border:1px solid var(--line);
+    border-radius:3px;padding:6px 8px;font-size:10px;color:var(--muted);line-height:1.55}
+  .log::-webkit-scrollbar{width:6px}
+  .log::-webkit-scrollbar-thumb{background:var(--teal-dim)}
+  .log b{color:var(--teal)}
+  .log .r{color:var(--red)}
+  .footer{padding:5px 16px;border-top:1px solid var(--line);color:var(--muted);
+    font-size:10px;letter-spacing:2px;display:flex;gap:20px;background:#060d0c}
+  .footer b{color:var(--teal)}
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand">
+      <div class="logo"></div>
+      <div class="title"><b>ESL Lab (CCU) Team</b><span>AERIAL MARKER TARGET</span></div>
+    </div>
+    <div class="sysbadge"><span class="dot" id="ledMode"></span><span id="modeTxt">IDLE</span></div>
+    <div class="sysbadge"><span class="dot" id="ledTelem"></span><span id="telemTxt">TELEMETRY --</span></div>
+    <div class="spacer"></div>
+    <div class="sysbadge"><span id="stateTxt" style="color:var(--amber)">STANDBY</span></div>
+    <div class="clock"><span id="clock">--:--:--</span><small id="date">UTC</small></div>
+  </header>
+
+  <main>
+    <!-- video stage -->
+    <section class="stage">
+      <img id="feed" src="/video_feed" alt="feed">
+      <div class="hud">
+        <div class="corner tl"></div><div class="corner tr"></div>
+        <div class="corner bl"></div><div class="corner br"></div>
+        <div class="cross"></div>
+        <div class="scan"></div>
+        <div class="rec" id="rec" style="display:none"><span class="dot"></span>REC</div>
+        <div class="feedtag" id="feedtag">CH-01 // NO SIGNAL</div>
+      </div>
+    </section>
+
+    <!-- dashboard -->
+    <section class="side">
+      <div class="card">
+        <h3>Mission Control</h3>
+        <div class="btns">
+          <button id="btnLive">&#9654; Initiate Live Feed</button>
+          <button class="stop" id="btnStop" disabled>&#9632; Terminate</button>
+          <label class="filelbl">&#8681; Upload Recon Video &rarr; Run
+            <input type="file" id="fileVid" accept="video/*">
+          </label>
+          <label class="filelbl srt">&#128206; Attach .SRT Telemetry (optional)
+            <input type="file" id="fileSrt" accept=".srt,.SRT">
+          </label>
+        </div>
+        <div class="uprog" id="uprog">
+          <div class="uprow"><span id="uplabel">UPLOADING</span><span id="upct">0%</span></div>
+          <div class="ubar"><i id="ubar"></i></div>
+        </div>
+        <div class="srtinfo" id="srtInfo">TELEMETRY SRC: attach .SRT before upload, or place matching sidecar in uploads/ (e.g. DJI_0034_30s.srt for DJI_0034_30s.mp4)</div>
+        <details class="adv">
+          <summary>ADVANCED PARAMETERS</summary>
+          <div class="field"><label>MAVLink conn</label><input id="mavlink" placeholder="/dev/ttyTHS1 | udp:…"></div>
+          <div class="field"><label>Camera source</label><input id="camsrc" value="0"></div>
+          <div class="field"><label>Sim lat</label><input id="simLat" value="25.0330"></div>
+          <div class="field"><label>Sim lon</label><input id="simLon" value="121.5654"></div>
+          <div class="field"><label>Sim alt AGL (m)</label><input id="simAlt" value="40"></div>
+          <div class="field"><label>SRT heading (deg)</label><input id="srtYaw" value="0"></div>
+          <div class="field"><label>Car conf</label><input id="carConf" value="0.25"></div>
+          <div class="field"><label>Marker conf</label><input id="mkConf" value="0.25"></div>
+          <div class="field"><label>Car imgsz</label><input id="imgsz" value="960"></div>
+          <div class="field"><label>Marker imgsz</label><input id="mkImgsz" value="384"></div>
+          <div class="field"><label>Mount pitch (deg) &mdash; offline only</label><input id="mount" value="45"></div>
+          <div class="field" style="color:var(--muted);font-size:9px;letter-spacing:1px;justify-content:flex-start">LIVE camera tilt is fixed at 40&deg; down (GoPro rig).</div>
+          <div class="field"><label>Target height (m)</label><input id="tgtH" value="1.5"></div>
+          <div class="field chk"><input type="checkbox" id="halfp" checked><label>FP16 (half precision) &mdash; faster</label></div>
+          <div class="field chk"><input type="checkbox" id="animate" checked><label>animate sim heading</label></div>
+        </details>
+      </div>
+
+      <div class="card">
+        <h3>Primary Target GPS<span class="tag" id="gpsSrc">--</span></h3>
+        <div class="gpsbox">
+          <div class="coord" id="tgtCoord">-- . -- , -- . --</div>
+          <div class="sub"><span id="tgtRange">GROUND RANGE --</span> &nbsp;|&nbsp; <span id="tgtSlant">SLANT --</span></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Drone Telemetry<span class="tag" id="telemSrc">--</span></h3>
+        <div class="grid2">
+          <div class="metric"><div class="k">LATITUDE</div><div class="v" id="tLat">--</div></div>
+          <div class="metric"><div class="k">LONGITUDE</div><div class="v" id="tLon">--</div></div>
+          <div class="metric"><div class="k">ALT AGL</div><div class="v amber" id="tAlt">-- <small>m</small></div></div>
+          <div class="metric"><div class="k">HEADING</div><div class="v" id="tYaw">-- <small>deg</small></div></div>
+          <div class="metric"><div class="k">ROLL</div><div class="v" id="tRoll">-- <small>deg</small></div></div>
+          <div class="metric"><div class="k">PITCH</div><div class="v" id="tPitch">-- <small>deg</small></div></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Tactical Map<span class="tag" id="mapSrc">DRONE TRACK</span></h3>
+        <div id="map"></div>
+        <div class="maplegend">
+          <span><i class="d"></i>DRONE</span>
+          <span><i class="t"></i>TARGET</span>
+          <span><i class="p"></i>FLIGHT PATH</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Sensor / System</h3>
+        <div class="grid3">
+          <div class="metric"><div class="k">FPS</div><div class="v big" id="sFps">--</div></div>
+          <div class="metric"><div class="k">LATENCY</div><div class="v" id="sLat">-- <small>ms</small></div></div>
+          <div class="metric"><div class="k">FRAME</div><div class="v" id="sFrame">--</div></div>
+          <div class="metric"><div class="k">CARS</div><div class="v big" id="sCars">--</div></div>
+          <div class="metric"><div class="k">MARKERS</div><div class="v big" style="color:var(--red)" id="sMk">--</div></div>
+          <div class="metric"><div class="k">HITS TOTAL</div><div class="v amber" id="sHits">--</div></div>
+        </div>
+        <div class="bar"><i id="prog"></i></div>
+        <div class="out" id="outDir">OUTPUT // --</div>
+        <div class="dl" id="dlinks" style="display:none"></div>
+      </div>
+
+      <div class="card">
+        <h3>Live Detections<span class="tag" id="detCount">0</span></h3>
+        <div class="dets" id="dets"><div class="empty">NO CONTACTS</div></div>
+      </div>
+
+      <div class="card">
+        <h3>Event Log</h3>
+        <div class="log" id="log"></div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>MODEL <b id="fModel">--</b></span>
+    <span>CAMERA <b id="fCam">--</b></span>
+    <span>DEVICE <b id="fDev">--</b></span>
+    <span class="spacer" style="flex:1"></span>
+    <span>ESL LAB (CCU) v1.0 // SECURE LINK <b>ACTIVE</b></span>
+  </footer>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let lastState = "", lastFrameSeen = -1, modelShown = false;
+
+// ---- tactical map (Leaflet + OpenStreetMap; no API key needed) ----------
+let map=null, droneMk=null, targetMk=null, trackLine=null, trackPts=[], mapCentered=false;
+function initMap(){
+  if(typeof L === 'undefined'){ $("map").innerHTML='<div class="mapwait">MAP OFFLINE (no network for tiles)</div>'; return; }
+  try{
+    map = L.map('map', {zoomControl:true, attributionControl:false})
+            .setView([23.5634, 120.4775], 17);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
+                {maxZoom:19, crossOrigin:true}).addTo(map);
+    trackLine = L.polyline([], {color:'#1de9b6', weight:2, opacity:.85}).addTo(map);
+    setTimeout(()=>map.invalidateSize(), 300);
+  }catch(e){ /* leave placeholder */ }
+}
+function resetTrack(){ trackPts=[]; if(trackLine) trackLine.setLatLngs([]); mapCentered=false; }
+function updateMap(tl, g){
+  if(!map) return;
+  const valid = tl && tl.lat!=null && tl.lon!=null && (Math.abs(tl.lat)>1e-6 || Math.abs(tl.lon)>1e-6);
+  if(valid){
+    const p=[tl.lat, tl.lon];
+    if(!droneMk){
+      droneMk = L.circleMarker(p,{radius:6,color:'#1de9b6',weight:2,
+        fillColor:'#1de9b6',fillOpacity:.9}).addTo(map);
+    } else droneMk.setLatLng(p);
+    const last = trackPts[trackPts.length-1];
+    if(!last || last[0]!==p[0] || last[1]!==p[1]){
+      trackPts.push(p); if(trackPts.length>2000) trackPts.shift();
+      if(trackLine) trackLine.setLatLngs(trackPts);
+    }
+    if(!mapCentered){ map.setView(p, 18); mapCentered=true; }
+  }
+  if(g && g.lat!=null && g.lon!=null){
+    const q=[g.lat, g.lon];
+    if(!targetMk){
+      targetMk = L.circleMarker(q,{radius:7,color:'#ff3b5c',weight:2,
+        fillColor:'#ff3b5c',fillOpacity:.85}).addTo(map);
+    } else targetMk.setLatLng(q);
+  }
+}
+
+function log(msg, cls){
+  const el = $("log");
+  const t = new Date().toLocaleTimeString('en-GB');
+  const line = document.createElement('div');
+  line.innerHTML = `<b>[${t}]</b> <span class="${cls||''}">${msg}</span>`;
+  el.prepend(line);
+  while(el.childElementCount > 60) el.lastChild.remove();
+}
+
+function tickClock(){
+  const d = new Date();
+  $("clock").textContent = d.toLocaleTimeString('en-GB');
+  $("date").textContent = d.toISOString().slice(0,10) + " LOCAL";
+}
+setInterval(tickClock, 1000); tickClock();
+
+function opts(){
+  return {
+    mavlink: $("mavlink").value.trim(),
+    source: $("camsrc").value.trim() || "0",
+    sim_lat: $("simLat").value, sim_lon: $("simLon").value, sim_alt: $("simAlt").value,
+    sim_animate: $("animate").checked, srt_yaw: $("srtYaw").value,
+    car_conf: $("carConf").value, marker_conf: $("mkConf").value,
+    imgsz: $("imgsz").value, marker_imgsz: $("mkImgsz").value, half: $("halfp").checked,
+    mount_pitch: $("mount").value, target_height: $("tgtH").value,
+  };
+}
+
+let srtFile = null;
+$("fileSrt").onchange = (e) => {
+  srtFile = e.target.files[0] || null;
+  const lbl = document.querySelector('.filelbl.srt');
+  const info = $("srtInfo");
+  if(srtFile){
+    lbl.classList.add('on'); info.classList.add('on');
+    info.textContent = `TELEMETRY SRC: .SRT ATTACHED (${srtFile.name})`;
+    log(`SRT telemetry armed: "${srtFile.name}" &mdash; real GPS will be used.`);
+  } else {
+    lbl.classList.remove('on'); info.classList.remove('on');
+    info.textContent = "TELEMETRY SRC: SIMULATED (attach .SRT for real GPS)";
+  }
+};
+
+$("btnLive").onclick = async () => {
+  log("Requesting LIVE feed acquisition…");
+  try{
+    const r = await fetch('/api/start_live',{method:'POST',
+      headers:{'Content-Type':'application/json'}, body:JSON.stringify(opts())});
+    const j = await r.json();
+    log(j.ok ? `LIVE armed &rarr; ${j.output_dir}` : `ERR ${j.error||''}`, j.ok?'':'r');
+  }catch(e){ log("Live start failed: "+e,'r'); }
+};
+
+$("btnStop").onclick = async () => {
+  log("TERMINATE issued.");
+  await fetch('/api/stop',{method:'POST'});
+};
+
+let uploading = false;
+$("fileVid").onchange = (e) => {
+  const f = e.target.files[0]; if(!f) return;
+  const fd = new FormData(); fd.append('video', f);
+  if(srtFile){ fd.append('srt', srtFile); }
+  const o = opts(); Object.keys(o).forEach(k => fd.append(k, o[k]));
+
+  const up = $("uprog"), bar = $("ubar"), pct = $("upct"), ulabel = $("uplabel");
+  uploading = true;
+  up.style.display = 'block'; bar.style.width = '0%'; pct.textContent = '0%';
+  ulabel.textContent = 'UPLOADING'; ulabel.style.color = 'var(--teal)';
+  $("btnLive").disabled = true;
+  log(`Uploading "${f.name}" (${(f.size/1e6).toFixed(1)} MB)…`);
+  if(srtFile) log(`Attaching SRT "${srtFile.name}"…`);
+
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', '/api/upload');
+  xhr.upload.onprogress = (ev) => {
+    if(ev.lengthComputable){
+      const p = Math.round(100 * ev.loaded / ev.total);
+      bar.style.width = p + '%'; pct.textContent = p + '%';
+      if(p >= 100) ulabel.textContent = 'UPLOAD COMPLETE \u2014 INITIALIZING';
+    }
+  };
+  xhr.onload = () => {
+    uploading = false;
+    let j = {}; try{ j = JSON.parse(xhr.responseText); }catch(_){}
+    if(xhr.status >= 200 && xhr.status < 300 && j.ok){
+      const tag = (j.srt_samples!=null)
+        ? ` [SRT: ${j.srt_samples} samples${j.srt_source?(' from '+j.srt_source):''}]`
+        : ' [SIM telemetry — no .SRT found]';
+      log(`PLAYBACK &rarr; ${j.output_dir}${tag}`);
+      bar.style.width = '100%'; pct.textContent = '100%';
+      ulabel.textContent = 'PROCESSING'; ulabel.style.color = 'var(--green)';
+      setTimeout(() => { up.style.display = 'none'; }, 1800);
+    } else {
+      log(`ERR ${j.error || xhr.statusText}`, 'r');
+      ulabel.textContent = 'UPLOAD FAILED'; ulabel.style.color = 'var(--red)';
+    }
+  };
+  xhr.onerror = () => {
+    uploading = false;
+    log("Upload failed (network error).", 'r');
+    ulabel.textContent = 'UPLOAD FAILED'; ulabel.style.color = 'var(--red)';
+  };
+  xhr.send(fd);
+  e.target.value = "";
+};
+
+function setLed(el, cls){ el.className = "dot" + (cls?(" "+cls):""); }
+
+function decimalToDms(deg, isLat){
+  if(deg==null || isNaN(deg)) return '--';
+  const hemi = isLat ? (deg>=0?'N':'S') : (deg>=0?'E':'W');
+  const ad = Math.abs(deg);
+  const d = Math.floor(ad);
+  const mf = (ad - d) * 60;
+  const m = Math.floor(mf);
+  const s = (mf - m) * 60;
+  return `${d}\u00b0${m}'${s.toFixed(1)}" ${hemi}`;
+}
+
+function fmtCoord(lat, lon, gps){
+  if(gps && gps.lat_dms && gps.lon_dms) return `${gps.lat_dms}  ${gps.lon_dms}`;
+  return `${decimalToDms(lat,true)}  ${decimalToDms(lon,false)}`;
+}
+
+async function poll(){
+  try{
+    const s = await (await fetch('/api/status')).json();
+    const running = s.running;
+    // header
+    $("modeTxt").textContent = s.mode;
+    $("stateTxt").textContent = s.state;
+    $("stateTxt").style.color = s.state==='ERROR'?'var(--red)':(running?'var(--green)':'var(--amber)');
+    setLed($("ledMode"), s.state==='ERROR'?'err':(running?'live':''));
+    const tl = s.telemetry||{};
+    $("telemTxt").textContent = "TELEMETRY " + (tl.source? tl.source.toUpperCase():'--');
+    setLed($("ledTelem"), tl.is_live?'live':(tl.source==='srt'?'live':(running?'warn':'')));
+    // show whether real SRT data or simulated bench values are driving the panel
+    const info = $("srtInfo");
+    if(running && tl.source==='srt'){
+      info.classList.add('on');
+      info.textContent = `TELEMETRY SRC: SRT (frame ${s.frame||0} — lat/lon/alt per video frame)`;
+    } else if(running && tl.source==='sim'){
+      info.classList.remove('on');
+      info.style.color = 'var(--red)';
+      info.textContent = 'WARNING: SIMULATED TELEMETRY — attach .SRT or place a matching .srt sidecar in uploads/';
+    } else if(running && tl.source==='live'){
+      info.classList.add('on');
+      info.textContent = 'TELEMETRY SRC: MAVLink / IMU (live flight controller)';
+    } else if(srtFile){
+      info.classList.add('on');
+      info.textContent = `TELEMETRY SRC: .SRT ATTACHED (${srtFile.name})`;
+    } else {
+      info.classList.remove('on');
+      info.style.color = '';
+      info.textContent = 'TELEMETRY SRC: SIMULATED (attach .SRT for real GPS)';
+    }
+    $("rec").style.display = running? 'flex':'none';
+    $("feedtag").textContent = running ? `CH-01 // ${s.mode} // ${s.source}` : 'CH-01 // NO SIGNAL';
+
+    // telemetry
+    $("tLat").textContent = tl.lat_dms || decimalToDms(tl.lat, true);
+    $("tLon").textContent = tl.lon_dms || decimalToDms(tl.lon, false);
+    $("tAlt").innerHTML = (tl.alt_agl!=null? tl.alt_agl.toFixed(1):'--')+' <small>m</small>';
+    $("tYaw").innerHTML = (tl.yaw_deg!=null? tl.yaw_deg.toFixed(0):'--')+' <small>deg</small>';
+    $("tRoll").innerHTML = (tl.roll_deg!=null? tl.roll_deg.toFixed(1):'--')+' <small>deg</small>';
+    $("tPitch").innerHTML = (tl.pitch_deg!=null? tl.pitch_deg.toFixed(1):'--')+' <small>deg</small>';
+    $("telemSrc").textContent = tl.source||'--';
+    if(tl.source==='sim') $("telemSrc").style.color = 'var(--red)';
+    else if(tl.source==='srt') $("telemSrc").style.color = 'var(--amber)';
+    else $("telemSrc").style.color = '';
+
+    // primary gps
+    const g = s.primary_gps;
+    if(g){
+      $("tgtCoord").textContent = fmtCoord(g.lat, g.lon, g);
+      $("tgtRange").textContent = "GROUND RANGE " + g.ground_range_m.toFixed(0) + " m";
+      $("tgtSlant").textContent = "SLANT " + g.slant_range_m.toFixed(0) + " m";
+      $("gpsSrc").textContent = "LOCKED";
+      $("gpsSrc").style.color = "var(--red)";
+    } else {
+      $("tgtCoord").textContent = "-- . -- , -- . --";
+      $("tgtRange").textContent = "GROUND RANGE --";
+      $("tgtSlant").textContent = "SLANT --";
+      $("gpsSrc").textContent = running?"SEARCH":"--";
+      $("gpsSrc").style.color = "var(--muted)";
+    }
+
+    // tactical map: plot drone position + flight path, and target when locked
+    updateMap(tl, g);
+
+    // system
+    $("sFps").textContent = (s.fps||0).toFixed(1);
+    $("sLat").innerHTML = (s.latency_ms||0).toFixed(0)+' <small>ms</small>';
+    $("sFrame").textContent = s.frame||0;
+    $("sCars").textContent = s.cars||0;
+    $("sMk").textContent = s.markers||0;
+    $("sHits").textContent = s.total_markers_seen||0;
+    $("outDir").textContent = "OUTPUT // " + (s.output_dir||'--');
+    const pct = (s.total>0)? Math.min(100, 100*s.frame/s.total) : (running?100:0);
+    $("prog").style.width = pct + "%";
+
+    // download links (marker GPS CSV + telemetry JSON + annotated video)
+    const dl = $("dlinks");
+    if(s.output_dir && s.output_dir !== '-'){
+      const name = s.output_dir.split('/').pop();
+      dl.innerHTML =
+        `<a href="/runs/${name}/marker_gps_log.csv" download>&#8681; MARKER GPS CSV</a>`
+        +`<a href="/runs/${name}/results.json" download>&#8681; TELEMETRY JSON</a>`
+        +`<a href="/runs/${name}/output.mp4" download>&#8681; ANNOTATED MP4</a>`;
+      dl.style.display = 'flex';
+    } else {
+      dl.style.display = 'none';
+    }
+
+    // detections
+    const dets = s.detections||[];
+    $("detCount").textContent = dets.length;
+    const box = $("dets");
+    if(dets.length===0){
+      box.innerHTML = '<div class="empty">'+(running?'SCANNING…':'NO CONTACTS')+'</div>';
+    } else {
+      box.innerHTML = dets.map((d,i)=>{
+        const hit = d.has_marker;
+        const mk = hit? `<span class="badge hit">MARKER</span>` : `<span class="badge clr">CLEAR</span>`;
+        return `<div class="det ${hit?'mk':''}"><span class="id">T${String(i+1).padStart(2,'0')}</span>`
+          +`<span class="cf">car ${(d.car_conf*100).toFixed(0)}%</span>${mk}</div>`;
+      }).join('');
+    }
+
+    // config footer
+    if(!modelShown && s.model_info){
+      $("fModel").textContent = s.model_info.car_weights + " + " + s.model_info.marker_weights;
+      $("fCam").textContent = (s.model_info.camera||'').replace(/CameraModel\(|\)/g,'');
+      if(s.config){
+        const c = s.config;
+        $("fDev").textContent = `${c.device} | car${c.imgsz}/mk${c.marker_imgsz} ${c.half?'FP16':'FP32'}`;
+      }
+      modelShown = true;
+    }
+
+    // buttons + log transitions
+    $("btnStop").disabled = !running;
+    $("btnLive").disabled = running || uploading;
+    if(s.state !== lastState){
+      if(s.message) log(s.message.replace(/->/g,'&rarr;'), s.state==='ERROR'?'r':'');
+      // clear the flight path when a fresh run spins up
+      if(s.state==='INITIALIZING' || (running && lastState==='STANDBY')) resetTrack();
+      lastState = s.state;
+    }
+  }catch(e){ /* transient */ }
+}
+initMap();
+setInterval(poll, 400); poll();
+log("ESL Lab (CCU) Team console online. Standing by.");
+</script>
+</body>
+</html>

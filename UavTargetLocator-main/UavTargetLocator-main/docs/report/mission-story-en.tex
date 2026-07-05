@@ -1,0 +1,1003 @@
+% Onboard Target Geolocation for the 2026 Presidential Cup Drone Competition
+% Build: latexmk -pdf mission-story-en.tex
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=2.3cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,decorations.pathreplacing}
+\usepackage{float}
+\usepackage{booktabs}
+\usepackage{caption}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+
+\newtheorem{prop}{Proposition}[section]
+\newtheorem{lem}[prop]{Lemma}
+\newtheorem{defn}[prop]{Definition}
+
+\tikzset{
+  blk/.style={draw=black!70, rounded corners=2pt, align=center, minimum height=8mm, inner sep=2.2mm, fill=blue!8, font=\small},
+  dat/.style={draw=black!60, align=center, inner sep=1.8mm, fill=orange!15, rounded corners=1pt, font=\small},
+  st/.style={draw=black!70, rounded corners=6pt, align=center, inner sep=2.2mm, fill=green!12, font=\small},
+  bad/.style={draw=black!70, rounded corners=2pt, align=center, inner sep=2mm, fill=red!12, font=\small},
+  arr/.style={-{Stealth[length=2.6mm]}, thick},
+  darr/.style={{Stealth[length=2.6mm]}-{Stealth[length=2.6mm]}, thick},
+  lbl/.style={font=\footnotesize},
+}
+
+\title{\textbf{Onboard Target Geolocation for the\\2026 Presidential Cup Drone Competition}\\
+\large A Mission-Day Story in Pictures --- from Setup to Takeoff to Target to Return ---\\
+with Full Theory and Mathematical Proofs}
+\author{The \texttt{uav-target-locator} project}
+\date{July 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This document follows one competition day of a quadrotor carrying a GoPro camera, an
+NVIDIA Jetson Orin, and an ArduPilot flight controller, competing in the
+\textbf{Presidential Cup Drone Competition ``UAV Key-Technology Challenge''}
+(hosted by Taiwan's NSTC; preliminaries in early July 2026 at the Asia UAV AI
+Innovation Application R\&D Center, Puzi, Chiayi). Its mission: autonomously detect an
+$80\times80$ cm red-X identification marker placed on a parked car, compute the car's
+GPS coordinates in real time, and report them to the Mission Planner ground station
+over MAVLink. Under the official scoring tiers,
+\textbf{a geolocation error $\le 50$ m earns the full positioning score for that target}
+(Proposition~\ref{prop:rayleigh}). Part~I tells the mission as sixteen illustrated
+scenes; Part~II derives and proves every step of the geometric pipeline: convergence of
+lens undistortion, construction of the viewing ray, ray--ground intersection, an error
+bound for the ENU$\to$WGS84 conversion, the first-order sensitivity analysis behind the
+self-reported error radius, and a probabilistic margin analysis against the official
+scoring function. Every formula corresponds line-by-line to
+\texttt{src/uav\_target\_locator/geolocate/locator.py}.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+%=====================================================================
+\part{The Mission Day, in Pictures}
+%=====================================================================
+
+\section{Scene 0: The Whole System at a Glance}
+
+\begin{figure}[H]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[node distance=7mm and 9mm]
+  \node[blk, fill=yellow!20] (gopro) {GoPro\\(Linear FOV)};
+  \node[blk, right=of gopro] (cap) {HDMI$\to$USB\\capture card};
+  \node[blk, right=of cap, fill=blue!15, minimum width=42mm] (orin) {\textbf{Jetson Orin}\\uav-target-locator\\RT-DETR (TensorRT) + geolocate};
+  \node[blk, right=of orin] (fc) {ArduPilot\\Flight Controller};
+  \node[blk, right=of fc, fill=green!15] (gcs) {Mission Planner\\(GCS)};
+  \node[blk, below=13mm of fc, fill=yellow!20] (gimbal) {Tarot T-3D VI\\gimbal (PWM)};
+  \draw[arr] (gopro) -- node[lbl,above]{HDMI} (cap);
+  \draw[arr] (cap) -- node[lbl,above]{UVC} (orin);
+  \draw[darr] (orin) -- node[lbl,above]{MAVLink} node[lbl,below]{serial} (fc);
+  \draw[darr] (fc) -- node[lbl,above]{915 MHz} (gcs);
+  \draw[arr] (fc) -- node[lbl,right]{PWM (tilt)} (gimbal);
+\end{tikzpicture}}
+\caption{The hardware chain. Between the Orin process and the flight controller there is
+exactly \textbf{one shared bidirectional MAVLink connection}: telemetry
+(\texttt{GLOBAL\_POSITION\_INT}) in, target reports
+(\texttt{CAMERA\_TRACKING\_GEO\_STATUS}) out, and gimbal commands over the same link.
+The gimbal is open-loop: ArduPilot converts MAVLink commands to PWM; no angle ever
+comes back.}
+\end{figure}
+
+At dawn on the competition field, the quadrotor's task fits in one sentence:
+\emph{find the red X marker on a car parked somewhere in the arena, report its latitude
+and longitude, and miss by no more than 50 metres}. All intelligence is onboard the
+Jetson Orin --- detection, confirmation, tracking, geolocation, and reporting --- with no
+ground-side computation.
+
+\section{Scene 1: T$-$60 min --- Ground Setup}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=6mm and 10mm]
+  \node[dat] (chess) {chessboard images\\(shot with the GoPro)};
+  \node[blk, right=of chess] (calib) {calibrate/\\ \texttt{cv2.calibrateCamera}};
+  \node[dat, right=of calib] (json) {\texttt{gopro.json}\\$f_x,f_y,c_x,c_y,k_i,p_i,s_i$};
+  \node[dat, below=9mm of chess] (pt) {\texttt{best.pt}\\(RT-DETR weights)};
+  \node[blk, right=of pt] (export) {on the Orin itself:\\ \texttt{yolo export format=engine}\\ \texttt{half=True imgsz=1280}};
+  \node[dat, right=of export] (engine) {\texttt{best.engine}};
+  \node[dat, below=9mm of pt] (cfg) {\texttt{config.yaml}\\telemetry / gimbal / confirm};
+  \node[st, right=26mm of cfg, minimum width=52mm] (systemd) {\texttt{systemd}: uav-target-locator.service\\autostarts \texttt{app.build()} on boot};
+  \draw[arr] (chess) -- (calib);
+  \draw[arr] (calib) -- (json);
+  \draw[arr] (pt) -- (export);
+  \draw[arr] (export) -- (engine);
+  \draw[arr] (json.east) -| ($(systemd.north)+(8mm,0)$);
+  \draw[arr] (engine.south) -- ($(systemd.north)+(20mm,0)$);
+  \draw[arr] (cfg) -- (systemd);
+\end{tikzpicture}
+\caption{Three preparation lines one hour before takeoff. (Top) chessboard calibration
+produces the camera intrinsics JSON --- the GoPro's barrel distortion is severe, so
+\textbf{intrinsics are effectively mandatory}; the \texttt{hfov\_deg} pinhole fallback is
+only a coarse last resort. (Middle) the TensorRT engine is \textbf{always exported on the
+very Orin that will run it}, never copied from a dev box. (Bottom) \texttt{config.yaml}
+injects every parameter; systemd brings the service up on boot.}
+\end{figure}
+
+Nobody touches code on competition day --- the three artefacts are prepared by
+procedure: calibration file in hand, engine compiled in place, config reviewed. At the
+scrutineering desk, once the aircraft passes inspection it is \textbf{powered off and
+left on the desk with its battery --- no further modification allowed} (rulebook).
+Scrutineering also includes an ``onboard target-detection test'': connect to the ground
+station, run recognition live, and log the video-link latency --- Scene~6's
+latest-frame-only design passes its first examination right here.
+
+\section{Scene 2: The Arena --- Asia UAV AI Center, Puzi, Chiayi (Bird's-Eye View)}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[scale=0.88]
+  % north arrow
+  \draw[arr] (11.5,3.1) -- (11.5,3.9) node[lbl,above]{N};
+  % flight area (yellow zone)
+  \draw[orange!80!black, very thick, dashed, fill=yellow!12] (0,0) rectangle (11,3.6);
+  \node[lbl, orange!60!black] at (5.5,3.85) {flight area (yellow zone): $\sim$1.7 km $\times$ 600 m, ceiling 200--400 ft};
+  % target zone (red, west)
+  \draw[red!70, thick, fill=red!15] (0.2,0.2) rectangle (3.8,3.4);
+  \node[lbl, red!70!black] at (2.0,3.05) {target zone (red, west side)};
+  % three cars
+  \foreach \x/\y in {1.0/1.1, 2.4/2.2, 3.1/0.8}{
+    \node[draw, fill=white, minimum width=5mm, minimum height=3mm, inner sep=0] at (\x,\y) {};
+    \node[red!70!black, font=\tiny\bfseries] at (\x,\y) {X};
+  }
+  \node[lbl, red!70!black] at (2.0,0.45) {prelims: 3 target cars};
+  % runway (take-off zone), east
+  \draw[black!70, thick, fill=black!10] (9.6,0.4) rectangle (10.4,3.2);
+  \node[font=\tiny, rotate=90] at (10.0,1.8) {takeoff zone 245 m $\times$ 65 m};
+  % center building
+  \node[draw, fill=blue!10, font=\tiny, align=center, inner sep=1.5mm] (ctr) at (12.6,1.0) {AI Center\\GCS + judges' TV};
+  \draw[arr, black!60] (ctr.west) -- (10.45,1.0);
+  % corner coords
+  \node[font=\tiny, black!60] at (1.7,-0.32) {(23.45174,\,120.27314)};
+  \node[font=\tiny, black!60] at (8.6,-0.32) {(23.44928,\,120.28824)};
+\end{tikzpicture}
+\caption{The arena (schematic after the rulebook's site map and coordinates; not to
+scale). The drone lifts off from the 245 m $\times$ 65 m takeoff zone in the east and
+sweeps west into the yellow zone; the target cars sit in the western red zone.
+\textbf{Once outside the takeoff zone, flight must be fully autonomous} --- any manual
+intervention voids the sortie; boundary cameras and a spotter drone help the line
+judges call out-of-bounds.}
+\end{figure}
+
+The corner coordinates of the takeoff zone (e.g.\ $23.451915,120.286446$) are published
+before race day --- load them into Mission Planner's geofence, align
+\texttt{config.yaml}'s operating band with the rulebook ceiling, and the ground setup is
+complete.
+
+\section{Scene 3: T$-$10 min --- Preparation Time and Power-On Checks}
+
+\begin{figure}[H]
+\centering
+\resizebox{0.95\linewidth}{!}{%
+\begin{tikzpicture}[node distance=7mm and 36mm]
+  \node[blk, fill=blue!15, minimum width=40mm] (orin) {Orin: pipeline running\\\texttt{http://orin:8010}};
+  \node[blk, left=of orin, fill=green!15] (laptop) {engineer's laptop\\\texttt{/stream} live video\\\texttt{/detections} raw boxes\\\texttt{/targets} confirmed only};
+  \node[blk, right=of orin] (fc) {ArduPilot};
+  \node[blk, below=13mm of fc, fill=yellow!20] (gimbal) {Tarot gimbal};
+  \draw[darr] (laptop) -- node[font=\scriptsize,above]{HTTP (monitoring only)} (orin);
+  \draw[darr] (orin) -- node[lbl,above]{heartbeat} node[font=\scriptsize,below]{\texttt{GLOBAL\_POSITION\_INT}} (fc);
+  \draw[arr] (fc) -- node[font=\scriptsize,right]{\texttt{PITCHYAW}$(-90^\circ)$} (gimbal);
+  \node[lbl, below=3mm of orin] {expected: \texttt{tracking\_status = IDLE} (no target yet --- \textbf{IDLE is not a fault})};
+\end{tikzpicture}}
+\caption{Power-on checks. The web view is a bench monitoring tool only; the real output
+channel is MAVLink. At startup the system commands the configured scan orientation
+(default $-90^\circ$, nadir). From here on, the camera attitude used by the geometry
+\textbf{is the very same configuration value sent to the gimbal} (single source of
+truth, Section~\ref{sec:invariants}).}
+\end{figure}
+
+The judge starts the 10-minute preparation countdown --- during it, \textbf{no
+liftoff or taxiing is allowed}. Set up the ground station, confirm the HDMI feed
+reaches the judges' TV, check the telemetry heartbeat and the IDLE messages, then
+signal ready: finish early and the flight-display clock starts early.
+
+\section{Scene 4: T$+$0 --- Autonomous Takeoff and Search}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[scale=0.95]
+  % ground
+  \draw[fill=green!12, draw=none] (-0.5,0) rectangle (11,-0.5);
+  \draw[thick] (-0.5,0) -- (11,0);
+  % drone
+  \node (drone) at (2.2,4.6) {\Large\(\boldsymbol{\times}\)};
+  \draw[thick] (1.7,4.6) -- (2.7,4.6);
+  \node[lbl, above=1mm of drone] {autonomous @ 90 m AGL (rulebook ceiling 200--400 ft $\approx$ 61--122 m)};
+  % camera cone
+  \draw[blue!60, thick] (2.2,4.5) -- (1.1,0);
+  \draw[blue!60, thick] (2.2,4.5) -- (3.3,0);
+  \draw[blue!20, fill=blue!10, opacity=0.6] (2.2,4.5) -- (1.1,0) -- (3.3,0) -- cycle;
+  \node[lbl, blue!60!black] at (2.2,1.1) {nadir FOV};
+  % altitude bracket
+  \draw[decorate,decoration={brace,amplitude=4pt}] (0.2,0) -- (0.2,4.5) node[midway,left=4pt,lbl]{$h$};
+  % lawnmower path (top view inset)
+  \begin{scope}[shift={(6.2,1.3)}, scale=0.85]
+    \draw[black!50, rounded corners=1pt] (0,0) rectangle (4.6,3.2);
+    \draw[arr, blue!70] (0.3,0.4) -- (4.2,0.4) -- (4.2,1.2) -- (0.4,1.2) -- (0.4,2.0) -- (4.2,2.0) -- (4.2,2.8) -- (0.6,2.8);
+    \node[lbl] at (2.3,3.5) {search pattern (top view)};
+    % car with X
+    \node[draw, fill=red!15, minimum width=7mm, minimum height=4mm, inner sep=0] (car) at (3.4,1.6) {};
+    \node[red!70!black, font=\footnotesize\bfseries] at (3.4,1.6) {X};
+    \node[lbl, below=0.5mm of car] {target car};
+  \end{scope}
+\end{tikzpicture}
+\caption{After takeoff the drone climbs into the operating band $60\le h\le120$ m ---
+precisely the rulebook's 200--400 ft ceiling in metres; outside it, estimates carry the
+\texttt{altitude\_out\_of\_range} quality flag. The camera points at nadir and sweeps
+the red zone in a lawnmower pattern; oblique scanning (e.g.\ $-60^\circ$) is also
+supported, at the cost of a geometry-amplified error radius
+(Proposition~\ref{prop:gain}). Multiple sorties fit inside the 10-minute flight window,
+each ending with an autonomous return to the takeoff zone.}
+\end{figure}
+
+\section{Scene 5: The Target --- an 80 cm Red X on a White Sedan}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[scale=1.0]
+  % side view
+  \begin{scope}
+    \draw[thick] (-0.4,0) -- (4.6,0);
+    \draw[black!70, fill=blue!4, rounded corners=2pt]
+      (0.2,0.35) -- (3.9,0.35) -- (3.9,0.9) -- (3.3,0.95) -- (2.9,1.45)
+      -- (1.3,1.45) -- (0.7,0.95) -- (0.2,0.9) -- cycle;
+    \fill[black!70] (1.0,0.35) circle (0.28);
+    \fill[black!70] (3.2,0.35) circle (0.28);
+    \fill[white] (1.0,0.35) circle (0.11);
+    \fill[white] (3.2,0.35) circle (0.11);
+    \draw[red!75!black, fill=red!70] (1.85,1.45) rectangle (2.45,1.58);
+    \node[lbl, red!70!black, above] at (2.15,1.62) {marker flat on the roof};
+    \node[lbl] at (2.1,-0.45) {side view: highway-approved white sedan};
+  \end{scope}
+  % top view
+  \begin{scope}[shift={(6.4,-0.5)}]
+    \draw[black!70, fill=blue!4, rounded corners=3pt] (0,0) rectangle (2.2,4.4);
+    \draw[black!50] (0.15,0.9) -- (2.05,0.9);
+    \draw[black!50] (0.15,3.4) -- (2.05,3.4);
+    \draw[red!75!black, fill=red!70] (0.5,1.55) rectangle (1.7,2.75);
+    \draw[white, line width=2.2pt] (0.68,1.73) -- (1.52,2.57);
+    \draw[white, line width=2.2pt] (0.68,2.57) -- (1.52,1.73);
+    \draw[decorate,decoration={brace,amplitude=3pt}] (1.82,1.55) -- (1.82,2.75)
+      node[midway,right=3pt,font=\tiny]{80 cm};
+    \node[lbl] at (1.1,-0.45) {top view (what the nadir camera sees)};
+  \end{scope}
+  % detector classes note
+  \node[dat, align=left, font=\scriptsize] at (11.2,1.6) {two RT-DETR classes:\\[1pt]
+    \texttt{car} --- full vehicle box\\
+    \texttt{marker} --- red X plate\\[2pt]
+    geolocation uses the \texttt{car}\\box's bottom-centre (Scene 8)};
+\end{tikzpicture}
+\caption{The official target (after rulebook Figures 9--10): a stationary
+highway-approved car with an $80\times80$ cm red-and-white X identification plate laid
+flat on the roof. From 90 m the plate spans barely a dozen pixels in a 1280-wide image
+--- the mathematical reason training and inference both insist on
+\texttt{imgsz=1280}: small objects cannot survive further downscaling.}
+\end{figure}
+
+Three such cars are scattered across the red zone in the preliminaries;
+\textbf{recognising and geolocating any one of them, then returning home}, earns a
+ranking slot --- ranked \emph{time first, accuracy second}, which is why the next
+scene's pipeline treats speed as a first-class design goal.
+
+\section{Scene 6: The Onboard Pipeline --- What Happens Every Frame}
+
+\begin{figure}[H]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[node distance=8mm and 9mm]
+  \node[blk] (fs) {FrameSource\\latest frame only};
+  \node[blk, right=of fs] (det) {Detector\\RT-DETR: car / marker};
+  \node[blk, right=of det] (conf) {confirm\\marker $\subset$ car box?};
+  \node[blk, right=of conf] (trk) {Tracker\\$N$ consecutive frames};
+  \node[blk, below=11mm of trk] (loc) {locate\\bbox$\to$GPS};
+  \node[blk, left=16mm of loc] (sink) {MavlinkSink\\single best target};
+  \node[st, left=16mm of sink] (out) {MAVLink\\$\to$ Mission Planner};
+  \node[dat, below=8mm of loc, xshift=-17mm] (telem) {telemetry\\lat/lon/$h$/$H$};
+  \node[dat, below=8mm of loc, xshift=17mm] (gim) {commanded gimbal\\$(\theta,\psi,\phi)$};
+  \draw[arr] (fs) -- (det);
+  \draw[arr] (det) -- (conf);
+  \draw[arr] (conf) -- (trk);
+  \draw[arr] (trk) -- (loc);
+  \draw[arr] (loc) -- (sink);
+  \draw[arr] (sink) -- (out);
+  \draw[arr] (telem.north) -- ([xshift=-5mm]loc.south);
+  \draw[arr] (gim.north) -- ([xshift=5mm]loc.south);
+  \node[lbl, below=2mm of gim] {while ROI-locked $\Rightarrow$ estimates nulled, IDLE is sent};
+\end{tikzpicture}}
+\caption{Per-frame flow: the top row runs left to right (capture $\to$ detect $\to$
+confirm $\to$ track), confirmed tracks drop down into geolocation, and the single best
+target flows left and out. Geolocation takes three inputs --- the car's bounding box,
+the instantaneous telemetry, and the \emph{commanded} gimbal orientation (the two data
+boxes feeding upward). The pipeline loops in a background thread and \textbf{always
+processes the newest frame} (stale frames are dropped), so end-to-end latency is
+bounded and never accumulates (the internal queue length is $\le 1$ by construction).}
+\end{figure}
+
+\section{Scene 7: The Ground-Station View --- Live Call-Out and Judging}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[scale=0.95]
+  % screen
+  \draw[black!80, thick, fill=black!85, rounded corners=2pt] (0,0) rectangle (7.8,4.6);
+  % video area
+  \draw[black!30, fill=black!60] (0.15,0.15) rectangle (5.4,4.45);
+  \draw[black!45, line width=3pt] (0.7,0.15) -- (1.9,4.45);
+  % car bbox
+  \draw[cyan!70, thick] (2.5,1.7) rectangle (4.3,3.0);
+  \node[font=\tiny, cyan!70] at (3.4,3.18) {car 0.91};
+  \draw[white!85!black, fill=white] (2.65,1.85) rectangle (4.15,2.85);
+  % marker bbox
+  \draw[red!70, thick] (3.05,2.1) rectangle (3.75,2.65);
+  \node[font=\tiny, red!60] at (3.4,1.95) {marker 0.88};
+  \draw[red!70, line width=1.4pt] (3.17,2.2) -- (3.63,2.55);
+  \draw[red!70, line width=1.4pt] (3.17,2.55) -- (3.63,2.2);
+  % right telemetry panel
+  \node[align=left, font=\scriptsize, white] at (6.45,2.6)
+    {tracking: ACTIVE\\[1pt]
+     WGS84\\ 23.450726\\ 120.286136\\[1pt]
+     TWD97\\ 177063.69\\ 2594375.62\\[1pt]
+     $h_{\mathrm{acc}}$ = 7.0 m};
+  \node[lbl] at (3.9,-0.42) {the GCS screen goes to the judges' TV over HDMI; the team calls out targets live};
+\end{tikzpicture}
+\caption{The live downlink view the rulebook requires (cf.\ its ``call-out
+illustration''): recognised targets must be boxed on screen with class and
+coordinates, and called out to the judges in real time. Coordinates may be shown as
+WGS84 latitude/longitude or TWD97 XY; the paper submission due 10 minutes after the
+flight must use TWD97. This system's \texttt{/targets} page and the Mission Planner
+map are exactly the sources of this view.}
+\end{figure}
+
+\section{Scene 8: From Pixel to Ray --- Geometry, Step One}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[scale=0.92]
+  % image plane
+  \draw[black!70, thick] (0,0) rectangle (5.2,3.6);
+  \node[lbl] at (2.6,3.9) {image plane ($1280\times720$)};
+  \fill (2.6,1.8) circle (1.2pt) node[lbl, below left]{$(c_x,c_y)$};
+  \fill[red!70!black] (4.1,1.1) circle (1.6pt) node[lbl, right]{$p_d$ (distorted)};
+  \fill[blue!70!black] (3.7,1.3) circle (1.6pt) node[lbl, above left]{$p_u$};
+  \draw[arr, blue!70] (4.1,1.1) to[bend left=18] (3.7,1.3);
+  \node[lbl, blue!70!black] at (4.0,0.55) {iterative undistortion};
+  % bbox with bottom center
+  \draw[red!60, thick] (1.0,0.6) rectangle (2.4,1.5);
+  \fill[red!70!black] (1.7,0.6) circle (1.6pt);
+  \node[lbl, red!70!black, below] at (1.7,0.55) {bbox bottom-centre $(u,v)$};
+  % arrow to axes
+  \draw[arr] (5.5,1.8) -- (6.6,1.8);
+  \node[lbl] at (6.05,2.15) {normalise};
+  % camera axes triad
+  \begin{scope}[shift={(8.6,1.5)}]
+    \draw[arr] (0,0) -- (1.5,0) node[lbl,right]{$\hat{r}$ (image right)};
+    \draw[arr] (0,0) -- (0,-1.3) node[lbl,below]{$\hat{d}$ (image down)};
+    \draw[arr] (0,0) -- (-0.85,0.75) node[lbl,above left]{$\hat{o}$ (optical axis)};
+    \fill (0,0) circle (1.2pt);
+    \node[lbl] at (1.1,1.5) {$\mathbf{r}\propto \hat{o}+x_n\hat{r}+y_n\hat{d}$};
+  \end{scope}
+\end{tikzpicture}
+\caption{The \textbf{bottom-centre of the car's bounding box} is taken as the ground
+contact point (wheels touch the ground, minimising height-induced bias). The pixel is
+back-projected with the intrinsics and the GoPro distortion is removed by fixed-point
+iteration (Proposition~\ref{prop:banach}), yielding normalised coordinates $(x_n,y_n)$;
+these are then combined along the gimbal-derived axes into a viewing ray in the body
+frame.}
+\end{figure}
+
+\section{Scene 9: Ray Meets Ground --- the Decisive Step}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[scale=1.0]
+  \draw[thick] (-0.5,0) -- (10,0) node[lbl, right]{ground $z=-h$};
+  \fill (2,3.4) circle (1.8pt) node[lbl, above]{drone (origin)};
+  \draw[decorate,decoration={brace,amplitude=4pt}] (0.6,0) -- (0.6,3.4) node[midway,left=4pt,lbl]{$h$};
+  % good ray
+  \draw[arr, blue!70] (2,3.4) -- (6.4,0);
+  \node[lbl, blue!70!black] at (4.9,2.1) {$\mathbf{r}^{\mathrm{ENU}}$, $r_z<0$};
+  \fill[red!70!black] (6.4,0) circle (2pt) node[lbl, below right]{$P=t^*\mathbf{r}^{\mathrm{ENU}}$,\ \ $t^*=-h/r_z$};
+  % bad rays
+  \draw[arr, red!60, dashed] (2,3.4) -- (9.6,3.0);
+  \node[lbl, red!60!black] at (8.3,3.5) {$|r_z|<\varepsilon$: ray\_parallel\_to\_ground};
+  \draw[arr, red!60, dashed] (2,3.4) -- (8.4,4.6);
+  \node[lbl, red!60!black] at (6.6,4.75) {$r_z\ge 0$: ray\_points\_above\_horizon};
+  % east/north offset
+  \draw[arr, black!60] (2,0) -- (6.4,0);
+  \node[lbl] at (3.0,-0.42) {$(E,N)=t^*(r_x,r_y)$};
+\end{tikzpicture}
+\caption{After rotating into ENU, the ray is intersected with the flat-ground plane.
+A unique intersection exists \emph{iff} $r_z<0$
+(Proposition~\ref{prop:intersect}); horizontal or upward rays are rejected by quality
+flags and the estimate is declared invalid ---
+\textbf{no answer is better than a wrong answer}.}
+\end{figure}
+
+At T$+$2:14, RT-DETR boxes a white sedan in frame 3{,}187 --- a red cross on its roof.
+Containment passes; the tracker starts counting. Three frames later: lock. The geometry
+answers: target 37 m ahead-right of the aircraft, ENU offset $(E,N)=(+21.4,+30.2)$ m.
+
+\section{Scene 10: The Four-Leg Coordinate Relay}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=6mm and 14mm]
+  \node[blk, fill=orange!15] (cam) {Camera\\$(x_n,y_n)$};
+  \node[blk, right=of cam] (body) {Body\\$x$=right, $y$=fwd, $z$=up};
+  \node[blk, right=of body] (enu) {ENU\\$E,N,U$};
+  \node[blk, right=of enu, fill=green!15] (gps) {WGS84\\$(\varphi,\lambda)$};
+  \draw[arr] (cam) -- node[lbl, above=3.5mm, align=center]{undistort +\\gimbal axes $(\theta,\psi,\phi)$} (body);
+  \draw[arr] (body) -- node[lbl, above=3.5mm, align=center]{heading\\rotation $R(H)$} (enu);
+  \draw[arr] (enu) -- node[lbl, above=3.5mm, align=center]{equirectangular\\approximation} (gps);
+\end{tikzpicture}
+\caption{The full relay: pixel $\to$ body $\to$ ENU $\to$ latitude/longitude. Every leg
+is closed-form; Part~II gives the formula and a correctness argument for each
+(Proposition~\ref{prop:nadir}, Eq.~\eqref{eq:body2enu},
+Proposition~\ref{prop:equirect}).}
+\end{figure}
+
+\section{Scene 11: Confirmation and Tracking --- Never Fooled by One Frame}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[scale=0.95]
+  % containment
+  \begin{scope}
+    \draw[blue!70, thick] (0,0) rectangle (3.4,2.2);
+    \node[lbl, blue!70!black] at (1.7,2.45) {car bbox $V$};
+    \draw[red!70, thick, fill=red!10] (1.1,0.7) rectangle (2.3,1.5);
+    \node[lbl, red!70!black] at (1.7,1.1) {marker $M$};
+    \node[lbl] at (1.7,-0.4) {$C=\dfrac{|M\cap V|}{|M|}\ \ge\ \tau=0.8$};
+  \end{scope}
+  % tracker timeline
+  \begin{scope}[shift={(5.4,0.4)}]
+    \foreach \i in {0,1,2,4,5,6}{
+      \node[draw, minimum size=5.5mm, font=\footnotesize, fill=green!20]
+            at (\i*0.75,1.3) {$\checkmark$};
+    }
+    \foreach \i in {3,7}{
+      \node[draw, minimum size=5.5mm, font=\footnotesize, fill=red!15]
+            at (\i*0.75,1.3) {$\times$};
+    }
+    \draw[decorate,decoration={brace,amplitude=4pt}] (-0.3,1.75) -- (1.8,1.75)
+      node[midway, above=4pt, lbl]{$N{=}3$ consecutive $\Rightarrow$ CONFIRMED};
+    \node[lbl, align=left] at (2.6,0.35) {then up to \texttt{max\_misses}$=5$ brief dropouts\\are tolerated (sticky), track ID is stable};
+  \end{scope}
+\end{tikzpicture}
+\caption{Two anti-false-positive gates. Spatially, at least $80\%$ of the marker box
+must lie inside the car box; temporally, the same track must be confirmed for $N$
+consecutive frames before it becomes a target (probability bound in
+Proposition~\ref{prop:falsetrack}). Once confirmed, brief occlusions do not reshuffle
+track IDs.}
+\end{figure}
+
+\section{Scene 12: Reporting to Mission Planner --- and the One Exception}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=6mm and 12mm]
+  \node[blk, minimum width=58mm, align=left] (msg) {\texttt{CAMERA\_TRACKING\_GEO\_STATUS}\\
+    \footnotesize lat, lon:\ degE7\quad alt:\ m (NaN if unknown)\\
+    \footnotesize h\_acc = error radius $e$ [m]\quad \textbf{hdg:\ radians} (beware!)\\
+    \footnotesize tracking\_status = ACTIVE};
+  \node[st, right=of msg] (mp) {Mission Planner\\map pin + error circle};
+  \node[bad, below=8mm of msg, minimum width=58mm] (idle) {no confirmed target, or gimbal ROI-locked:\\
+    rate-limited \texttt{IDLE} messages (\textbf{silence is not an option})};
+  \draw[arr] (msg) -- node[lbl, above]{$\le$ 2 Hz} (mp);
+  \draw[arr] (idle.east) -| (mp.south);
+\end{tikzpicture}
+\caption{Exactly \textbf{one best target} (the highest-confidence confirmed track) is
+ever reported, rate-limited. If the operator commands the gimbal to stare at a target
+(ROI lock), the true camera angles become unknown (open loop, no feedback), so the
+system nulls its estimates and sends IDLE instead --- this is the validity gating.}
+\end{figure}
+
+\section{Scene 13: The Error Budget --- Why $\le 50$ m Is Safe}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[scale=0.98]
+  % error circle
+  \begin{scope}
+    \draw[thick] (-0.3,0) -- (4.3,0);
+    \fill[red!70!black] (2,0) circle (2pt);
+    \draw[blue!60, thick, dashed] (2,0) circle (1.15);
+    \draw[arr, blue!70] (2,0) -- (3.15,0) node[lbl, midway, above]{$e$};
+    \node[lbl] at (2,-1.55) {$1\sigma$ circle: reported point vs truth};
+    \node[lbl, blue!70!black] at (2,1.5) {$h{=}90$ m nadir:\ $e\approx 7.0$ m};
+  \end{scope}
+  % gain curve
+  \begin{scope}[shift={(6.3,-1.2)}]
+    \draw[arr] (0,0) -- (4.6,0) node[lbl, below]{$\alpha$ (tilt from nadir)};
+    \draw[arr] (0,0) -- (0,3.0) node[lbl, left]{$g$};
+    \draw[blue!70, thick] plot[smooth] coordinates {(0,0.5) (0.9,0.535) (1.8,0.665) (2.7,1.0) (3.6,1.51) (4.2,2.1)};
+    \node[lbl, blue!70!black] at (2.4,2.35) {$g(\alpha)=\dfrac{1}{\cos^2\alpha}$};
+    \foreach \x/\l in {0/$0^\circ$, 1.8/$30^\circ$, 3.6/$45^\circ$}{
+      \draw (\x,0.06) -- (\x,-0.06) node[lbl, below]{\l};
+    }
+  \end{scope}
+\end{tikzpicture}
+\caption{Every estimate carries a self-reported error radius $e$ (an RSS of six
+first-order terms, Section~\ref{sec:error}). The tilt-sensitivity gain
+$g=1/\cos^2\alpha$ (Proposition~\ref{prop:gain}) explains why oblique scanning costs
+accuracy: at $h{=}90$ m, nadir gives $e\approx7.0$ m and a $-60^\circ$ oblique scan
+gives $e\approx9.2$ m --- squarely inside the top tier of the official scoring
+function ($\le50$ m $\Rightarrow$ the full 10 positioning points per target,
+Proposition~\ref{prop:rayleigh}). Targets near the frame edge get a conservative
+$\times1.5$ factor.}
+\end{figure}
+
+\section{Scene 14: T$+$8 min --- Return and Landing}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[scale=0.95]
+  % ground + runway
+  \draw[fill=green!12, draw=none] (-0.4,-0.12) rectangle (11.6,-0.5);
+  \draw[thick] (-0.4,-0.12) -- (11.6,-0.12);
+  \draw[black!60, fill=black!14] (7.4,-0.12) rectangle (11.0,0.0);
+  \node[lbl] at (9.2,-0.75) {takeoff zone (245 m runway)};
+  % geofence boundary
+  \draw[red!60, dashed, thick] (0.5,-0.12) -- (0.5,4.6);
+  \node[lbl, red!60!black, above] at (0.5,4.6) {flight-area boundary};
+  % boundary camera icon
+  \draw[black!70, fill=black!30] (0.7,3.0) rectangle (1.1,3.28);
+  \draw[black!70, fill=black!30] (1.1,3.06) -- (1.32,3.2) -- (1.32,2.94) -- cycle;
+  \node[font=\tiny, black!60, right] at (1.4,3.1) {boundary cameras + spotter drone (line judges)};
+  % descent path
+  \draw[arr, blue!70, thick] (3.7,4.05) .. controls (6.3,3.8) and (7.7,2.5) .. (9.1,0.4);
+  % drone at start
+  \node at (3.7,4.23) {\Large\(\boldsymbol{\times}\)};
+  \draw[thick] (3.2,4.23) -- (4.2,4.23);
+  \node[lbl, above=1mm] at (3.7,4.37) {mission done, autonomous RTL};
+  \node[lbl, blue!70!black, align=center] at (8.9,2.2) {reaching the airspace above the\\takeoff zone counts as a successful\\return (line judges' visual call)};
+  % aftermath note
+  \node[st, font=\scriptsize, align=center] at (4.4,1.0) {10-minute teardown after the display window:\\hand in printed screenshots + TWD97 coordinates};
+\end{tikzpicture}
+\caption{Fully autonomous return --- per the rulebook, re-entering the airspace above
+the takeoff zone already counts as a successful return (judged visually); landing is
+not required for the score. After landing, the team hands in printed recognition
+screenshots and TWD97 coordinates during teardown, proving ``recognised +
+geolocated''. The Mission Planner map pin and its $h_{\mathrm{acc}}$ circle are the
+direct source of that paperwork.}
+\end{figure}
+
+\section{Scene 15: The Mission Timeline --- from Scrutineering to Paper Hand-In}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+  \draw[thick, -{Stealth[length=3mm]}] (0,0) -- (13.4,0);
+  \foreach \x/\t/\l in {
+    0.4/check-in/{aircraft +\\detection test},
+    2.3/T$-$10/{prep 10 min\\(judge's clock)},
+    4.3/T$+$0/{autonomous\\takeoff, 90 m},
+    6.1/T$+$2/{car+X\\detected},
+    7.9/T$+$3/{3-frame confirm\\ACTIVE report},
+    9.9/T$+$8/{back above\\the runway},
+    12.3/T$+$20/{teardown: TWD97\\paper hand-in}}{
+    \draw (\x,0.09) -- (\x,-0.09);
+    \node[lbl, above=1mm] at (\x,0.1) {\t};
+    \node[lbl, align=center, below=1mm] at (\x,-0.1) {\l};
+  }
+  \node[st] at (6.6,1.45) {prelim ranking: time first, accuracy second --- error $\le 50$ m = full positioning score};
+\end{tikzpicture}
+\caption{The full competition-day timeline (rulebook schedule: check-in 20--30 min,
+preparation 10 min, flight display 10 min, teardown 10 min). By the time the aircraft
+lands, the car has long been pinned on the Mission Planner map: a red dot near latitude
+$23.45^\circ$N with a 7-metre error circle.}
+\end{figure}
+
+The story is told. One question remains: \textbf{why should anyone believe these
+numbers?} Part~II turns every step into verifiable mathematics.
+
+\newpage
+%=====================================================================
+\part{Theory and Proofs}
+%=====================================================================
+
+\section{Notation and Problem Statement}
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}llll@{}}
+\toprule
+Symbol & Meaning & Source & Code \\
+\midrule
+$(u,v)$ & bottom-centre pixel of the car box & detector & \texttt{bbox.bottom\_center()} \\
+$f_x,f_y,c_x,c_y$ & camera intrinsics & calibration & \texttt{CameraIntrinsics} \\
+$k_{1..6},p_{1,2},s_{1..4}$ & distortion (rational + thin-prism) & calibration & \texttt{distortion\_coeffs} \\
+$(x_n,y_n)$ & undistorted normalised coords & \S\ref{sec:undistort} & \texttt{undistort\_pixel\_...} \\
+$\theta,\psi,\phi$ & gimbal pitch/yaw/roll (commanded) & config & \texttt{GimbalOrientation} \\
+$H$ & vehicle heading (clockwise from north) & telemetry & \texttt{heading\_deg} \\
+$h$ & altitude above ground (AGL) [m] & telemetry & \texttt{agl\_altitude\_m} \\
+$\mathbf{r},\mathbf{r}^{\mathrm{ENU}}$ & unit viewing ray (body / ENU) & \S\ref{sec:ray} & \texttt{camera\_ray\_to\_body} \\
+$(E,N)$ & east/north offset of the target [m] & \S\ref{sec:intersect} & \texttt{east\_m,north\_m} \\
+$(\varphi,\lambda)$ & latitude, longitude [deg] & \S\ref{sec:gps} & \texttt{add\_enu\_to\_gps} \\
+$R$ & Earth radius $6\,378\,137$ m & constant & \texttt{EARTH\_RADIUS\_M} \\
+$e$ & self-reported error radius [m] & \S\ref{sec:error} & \texttt{error\_radius\_m} \\
+\bottomrule
+\end{tabular}
+\caption{Notation. Body frame: $x$ right, $y$ forward, $z$ up. Gimbal convention:
+$\theta=-90^\circ$ is nadir; $\psi$ is measured from the nose, positive to the right.}
+\end{table}
+
+\textbf{Problem.} Given a single-frame detection box, the simultaneous telemetry sample
+$(\varphi_0,\lambda_0,h,H)$, the intrinsics, and the commanded gimbal orientation,
+compute the target's $(\varphi_t,\lambda_t)$ and an error radius $e$ --- or declare the
+estimate invalid.
+
+\textbf{Flat-ground assumption.} The target sits on the horizontal plane $z=-h$ relative
+to the aircraft (the competition arena is flat and level with the takeoff point).
+
+\section{Camera Model and Convergence of Undistortion}\label{sec:undistort}
+
+Forward (projection) model: let $x,y$ be ideal pinhole normalised coordinates,
+$r^2=x^2+y^2$. The OpenCV rational + thin-prism distortion maps them to
+\begin{equation}\label{eq:forward}
+\begin{aligned}
+x_d &= x\,D(r^2) + \underbrace{2p_1xy + p_2(r^2{+}2x^2) + s_1r^2 + s_2r^4}_{\Delta_x(x,y)},\\
+y_d &= y\,D(r^2) + \underbrace{p_1(r^2{+}2y^2) + 2p_2xy + s_3r^2 + s_4r^4}_{\Delta_y(x,y)},
+\end{aligned}
+\qquad
+D(r^2)=\frac{1+k_1r^2+k_2r^4+k_3r^6}{1+k_4r^2+k_5r^4+k_6r^6}.
+\end{equation}
+What we measure is $x_d=(u-c_x)/f_x$, $y_d=(v-c_y)/f_y$; geolocation needs the inverse.
+The code solves it by fixed-point iteration
+\begin{equation}\label{eq:iter}
+(x^{(k+1)},y^{(k+1)}) \;=\; T(x^{(k)},y^{(k)})
+\;:=\;\Bigl(\frac{x_d-\Delta_x(x^{(k)},y^{(k)})}{D(r_k^2)},\;
+\frac{y_d-\Delta_y(x^{(k)},y^{(k)})}{D(r_k^2)}\Bigr),
+\end{equation}
+started at $(x^{(0)},y^{(0)})=(x_d,y_d)$ and run for 5 iterations.
+
+\begin{prop}[Convergence of the undistortion iteration]\label{prop:banach}
+Let $B\subset\mathbb{R}^2$ be a closed ball containing $(x_d,y_d)$ with $T(B)\subseteq B$,
+and assume moderate distortion so that the Jacobian satisfies
+$L:=\sup_{z\in B}\lVert J_T(z)\rVert_2<1$. Then:
+(i) $T$ has a unique fixed point $z^*=(x^*,y^*)$ in $B$;
+(ii) $z^*$ is exactly the inverse of the forward model \eqref{eq:forward};
+(iii) the iteration converges linearly,
+$\lVert z^{(k)}-z^*\rVert\le L^k\lVert z^{(0)}-z^*\rVert$, so 5 iterations leave a
+residual of $O(L^5)$.
+\end{prop}
+
+\begin{proof}
+(i) $T$ is a contraction on a closed ball; the Banach fixed-point theorem gives
+existence and uniqueness.
+(ii) A fixed point satisfies $x^*D(r^{*2}) = x_d-\Delta_x(x^*,y^*)$, i.e.
+$x_d = x^*D(r^{*2})+\Delta_x(x^*,y^*)$, which is precisely \eqref{eq:forward}
+(similarly in $y$); hence $z^*$ maps the measured, distorted point back to the ideal
+pinhole point.
+(iii) Standard contraction estimate:
+$\lVert z^{(k)}-z^*\rVert=\lVert T(z^{(k-1)})-T(z^*)\rVert\le L\lVert z^{(k-1)}-z^*\rVert$,
+then induct.
+\end{proof}
+
+\noindent\emph{Remark.} For a calibrated GoPro in Linear mode the coefficients are small
+and $r^2\lesssim1$ within the frame, so $L\ll1$ in practice and 5 iterations leave far
+less than a pixel of residual --- the mathematical reason calibration is mandatory while
+the pinhole fallback is only coarse.
+
+\section{Constructing the Viewing Ray}\label{sec:ray}
+
+From the gimbal angles $(\theta,\psi,\phi)$, build the optical and image axes in the
+body frame ($x$ right, $y$ forward, $z$ up):
+\begin{equation}\label{eq:axes}
+\hat{o}=\begin{pmatrix}\sin\psi\cos\theta\\ \cos\psi\cos\theta\\ \sin\theta\end{pmatrix},\qquad
+\hat{r}=\begin{pmatrix}\cos\psi\\ -\sin\psi\\ 0\end{pmatrix},\qquad
+\hat{d}=\hat{o}\times\hat{r},
+\end{equation}
+and if $\phi\ne0$ rotate $(\hat{r},\hat{d})$ within the image plane:
+$\hat{r}'=\cos\phi\,\hat{r}+\sin\phi\,\hat{d}$,\quad
+$\hat{d}'=-\sin\phi\,\hat{r}+\cos\phi\,\hat{d}$. The viewing ray is
+\begin{equation}\label{eq:ray}
+\mathbf{r}=\operatorname{normalize}\bigl(\hat{o}+x_n\hat{r}'+y_n\hat{d}'\bigr).
+\end{equation}
+
+\begin{lem}[Orthonormal frame]\label{lem:frame}
+For all $\theta,\psi$, the set $\{\hat{r},\hat{d},\hat{o}\}$ is a right-handed
+orthonormal basis; the in-plane roll rotation preserves this property.
+\end{lem}
+
+\begin{proof}
+$\lVert\hat{o}\rVert^2=\cos^2\theta(\sin^2\psi+\cos^2\psi)+\sin^2\theta=1$ and
+$\lVert\hat{r}\rVert=1$; moreover
+$\hat{o}\cdot\hat{r}=\sin\psi\cos\theta\cos\psi-\cos\psi\cos\theta\sin\psi=0$.
+Hence $\hat{d}=\hat{o}\times\hat{r}$ is orthogonal to both with
+$\lVert\hat{d}\rVert=\lVert\hat{o}\rVert\lVert\hat{r}\rVert\sin90^\circ=1$, and
+$(\hat{r},\hat{d},\hat{o})$ is right-handed by the definition of the cross product.
+A roll is an orthogonal transformation of that plane and preserves orthonormality.
+\end{proof}
+
+\begin{prop}[Directional correctness at nadir]\label{prop:nadir}
+Let $\theta=-90^\circ$, $\psi=\phi=0$. Then image-up ($y_n<0$) maps to body
+\emph{forward}, and image-right ($x_n>0$) maps to body \emph{right}.
+\end{prop}
+
+\begin{proof}
+Substituting into \eqref{eq:axes}: $\hat{o}=(0,0,-1)$, $\hat{r}=(1,0,0)$,
+$\hat{d}=(0,0,-1)\times(1,0,0)=(0,-1,0)$. By \eqref{eq:ray},
+$\mathbf{r}\propto(x_n,\,-y_n,\,-1)$: $y_n<0$ contributes $+y$ (forward), $x_n>0$
+contributes $+x$ (right).
+\end{proof}
+
+This proposition is the mathematical content of the unit test
+\texttt{test\_image\_top\_maps\_to\_drone\_front}: the sign conventions of the pipeline
+are verified algebraically, not assumed.
+
+\section{Body $\to$ ENU and the Ground Intersection}\label{sec:intersect}
+
+With heading $H$ (clockwise from north), the horizontal body components rotate into
+east/north coordinates:
+\begin{equation}\label{eq:body2enu}
+\begin{pmatrix}E\\N\end{pmatrix}
+=\begin{pmatrix}\cos H & \sin H\\ -\sin H & \cos H\end{pmatrix}
+\begin{pmatrix}r_x\\ r_y\end{pmatrix},\qquad r^{\mathrm{ENU}}_z=r_z .
+\end{equation}
+(Sanity check: at $H=0$ the nose points north and body-right is east; at $H=90^\circ$
+the nose points east and ``forward'' becomes east.)
+
+\begin{prop}[Existence, uniqueness, conditioning of the ground intersection]\label{prop:intersect}
+Let $h>0$, ground plane $z=-h$, and ray $P(t)=t\,\mathbf{r}^{\mathrm{ENU}}$, $t\ge0$.
+(i) An intersection exists and is unique $\iff r_z<0$; then $t^*=-h/r_z$ and the
+horizontal offset is $(E,N)=t^*(r_x,r_y)$.
+(ii) If $r_z\ge0$ there is no intersection.
+(iii) The sensitivity is $\bigl|\partial t^*/\partial r_z\bigr| = h/r_z^{2}$, which
+diverges as $r_z\to0^-$: near-horizontal rays are numerically ill-conditioned.
+\end{prop}
+
+\begin{proof}
+(i)(ii) Solve $t\,r_z=-h$. For $r_z<0$ the unique non-negative solution is
+$t^*=-h/r_z>0$; for $r_z=0$ there is no solution; for $r_z>0$ the solution is negative,
+hence not on the ray. (iii) Differentiate $t^*=-h/r_z$.
+\end{proof}
+
+The code therefore erects two guards: $|r_z|<\varepsilon$ ($10^{-6}$) raises
+\texttt{ray\_parallel\_to\_ground}, and $r_z\ge0$ raises
+\texttt{ray\_points\_above\_horizon}; both invalidate the estimate --- exactly the
+pathological cases (ii)(iii).
+
+\section{ENU $\to$ WGS84 with an Error Bound}\label{sec:gps}
+
+The equirectangular (local tangent plane) approximation is used:
+\begin{equation}\label{eq:enu2gps}
+\varphi_t=\varphi_0+\frac{180}{\pi}\,\frac{N}{R},\qquad
+\lambda_t=\lambda_0+\frac{180}{\pi}\,\frac{E}{R\cos\varphi_0}.
+\end{equation}
+
+\begin{prop}[Approximation error bound]\label{prop:equirect}
+Let the horizontal offset be $d=\sqrt{E^2+N^2}\le 200$ m and $|\varphi_0|\le 30^\circ$.
+The positional error $\varepsilon_1$ of \eqref{eq:enu2gps} relative to the spherical
+great-circle solution, and the error $\varepsilon_2$ of approximating the WGS84
+ellipsoid by the single radius $R$, satisfy
+\[
+\varepsilon_1 \;\le\; \frac{d^2}{2R}\,\tan|\varphi_0| \;\approx\; 2\ \mathrm{mm},
+\qquad
+\varepsilon_2 \;\le\; 0.7\%\times d \;\approx\; 1.4\ \mathrm{m},
+\]
+both negligible against the 50 m scoring threshold.
+\end{prop}
+
+\begin{proof}
+Moving $N$ along a meridian gives $\Delta\varphi=N/R$ exactly on a sphere; the error
+comes from evaluating the longitude conversion at the departure latitude. The target's
+latitude differs by $\Delta\varphi\le d/R$, and the first-order variation of
+$1/\cos\varphi$ is $\tan\varphi\sec\varphi$, so the relative error of the longitude
+term is $\le\tan|\varphi_0|\,d/R$, i.e.\ a horizontal error
+$\le d^2\tan|\varphi_0|/R$; symmetrising about the midpoint halves it to
+$d^2\tan|\varphi_0|/(2R)$. With $d=200$ m, $R=6.378\times10^6$ m,
+$\tan30^\circ\approx0.577$ this is $\approx1.8$ mm.
+For the ellipsoid: at $|\varphi|\le30^\circ$ the meridian radius of curvature is
+$M\in[6\,335,6\,354]$ km and the prime-vertical radius $N_r\in[6\,378,6\,384]$ km;
+using $R=6\,378$ km for both incurs a scale error
+$\max\{|R-M|/M,\ |R-N_r|/N_r\}\le0.7\%$, i.e.\ $\le1.4$ m at $d=200$ m.
+\end{proof}
+
+\section{The Error-Radius Model}\label{sec:error}
+
+Each estimate carries a $1\sigma$ error radius, the RSS of six first-order error terms
+(variances add for independent zero-mean sources):
+\begin{equation}\label{eq:rss}
+e=\sqrt{e_0^2+e_{\mathrm{lvl}}^2+e_{\mathrm{hdg}}^2+e_{\theta}^2+e_{\psi}^2+e_{h}^2}\,,
+\qquad\text{multiplied by }1.5\text{ for frame-edge targets,}
+\end{equation}
+where, with geometry gain $g:=1/\max(r_z^2,\varepsilon)$ and horizontal distance
+$D=\sqrt{E^2+N^2}$:
+\[
+e_{\mathrm{lvl}}=h\tan\delta_{\mathrm{lvl}}\cdot g,\quad
+e_{\mathrm{hdg}}=D\tan\delta_{\mathrm{hdg}},\quad
+e_{\theta}=h\tan\delta_{\theta}\cdot g,\quad
+e_{\psi}=D\tan\delta_{\psi},\quad
+e_{h}=\rho\,h,
+\]
+with defaults $\delta_{\mathrm{lvl}}=\delta_{\mathrm{hdg}}=3^\circ$,
+$\delta_{\theta}=\delta_{\psi}=2^\circ$, $\rho=3\%$, $e_0=3$ m.
+
+\begin{prop}[Tilt sensitivity and the geometry gain]\label{prop:gain}
+Let the central ray deviate from the vertical by $\alpha$ (so $r_z=-\cos\alpha$), and
+let the ground range be $D(\alpha)=h\tan\alpha$. The first-order sensitivity to tilt is
+\[
+\frac{\partial D}{\partial\alpha}=\frac{h}{\cos^2\alpha}=h\cdot\frac{1}{r_z^2},
+\]
+so tilt-type errors (vehicle levelling, gimbal pitch) produce first-order ground errors
+$h\tan\delta\cdot 1/r_z^{2}$ --- the origin of the gain $g$; at nadir ($\alpha=0$)
+$g=1$, at $\alpha=45^\circ$ $g=2$. Azimuth-type errors (heading, gimbal yaw) rotate the
+horizontal offset vector by a small angle $\delta$, giving arc-length error
+$\approx D\tan\delta$.
+\end{prop}
+
+\begin{proof}
+Differentiate $D(\alpha)=h\tan\alpha$: $D'(\alpha)=h\sec^2\alpha=h/\cos^2\alpha$, and
+for the central ray $r_z=-\cos\alpha$, hence $1/\cos^2\alpha=1/r_z^2$.
+Rotation part: for an offset vector $\mathbf{p}$ with $\lVert\mathbf{p}\rVert=D$ rotated
+about the vertical by $\delta$,
+$\lVert R_\delta\mathbf{p}-\mathbf{p}\rVert=2D\sin(\delta/2)\le D\tan\delta$ for small
+$\delta$. Altitude term: $\partial D/\partial h=\tan\alpha\le1$ for $\alpha\le45^\circ$,
+so an altitude error $\Delta h=\rho h$ causes ground error $\le\rho h$; the code uses
+$e_h=\rho h$ as the conservative bound.
+\end{proof}
+
+\noindent\emph{Numerical example.} $h=90$ m. Nadir ($\alpha=0$, $D\approx0$):
+$e=\sqrt{3^2+4.72^2+0+3.14^2+0+2.7^2}\approx7.0$ m. Oblique $\theta=-60^\circ$
+($\alpha=30^\circ$, $g=4/3$, $D=51.96$ m):
+$e=\sqrt{3^2+6.29^2+2.72^2+4.19^2+1.81^2+2.7^2}\approx9.2$ m. The margins against the
+50 m threshold are roughly $7\times$ and $5\times$.
+
+\section{The Official Scoring Function and the Winning Margin}\label{sec:score}
+
+The rulebook (finals) scores target $i$ as a recognition part $\gamma_i$ plus a
+positioning part $\tfrac{\gamma_i}{5}\varepsilon_i$:
+\begin{equation}\label{eq:idtotal}
+\mathrm{ID}_{\mathrm{total}}=\sum_{i=1}^{N}\Bigl(\gamma_i+\frac{\gamma_i}{5}\,\varepsilon_i\Bigr),
+\qquad N=10,\qquad
+\gamma_i=\begin{cases}5,&\text{recognised}\\[2pt]0,&\text{missed}\end{cases}
+\end{equation}
+\begin{equation}\label{eq:tiers}
+\varepsilon_i=\varepsilon(d_i)=
+\begin{cases}
+10,& d_i\le 50\ \mathrm{m}\\
+8,& d_i\le 100\ \mathrm{m}\\
+6,& d_i\le 150\ \mathrm{m}\\
+4,& d_i\le 200\ \mathrm{m}\\
+2,& d_i\le 250\ \mathrm{m}\\
+0,& \text{otherwise}
+\end{cases}
+\end{equation}
+where $d_i$ is the distance between the reported point and ground truth; a single
+target is worth at most $5+10=15$, capping the general division at 150. The
+preliminaries are simpler still: recognising and geolocating \textbf{one} target plus
+a successful return earns a ranking slot, ranked \emph{time first, accuracy second}.
+
+\begin{prop}[Probability of hitting the 50 m tier]\label{prop:rayleigh}
+Assume the east and north positioning errors are independent with
+$E,N\sim\mathcal{N}(0,\sigma^2)$. Then the miss distance $d=\sqrt{E^2+N^2}$ is
+Rayleigh-distributed and
+\[
+P(d>r)=\exp\!\Bigl(-\frac{r^2}{2\sigma^2}\Bigr).
+\]
+With the nadir self-estimate $\sigma=7.0$ m of Section~\ref{sec:error},
+$P(d>50)=e^{-25.5}\approx 8\times10^{-12}$; even inflating conservatively to
+$\sigma=15$ m leaves $P(d>50)=e^{-5.56}\approx 0.4\%$. In other words, whenever the
+system declares an estimate valid, the top tier $\varepsilon=10$ is a
+near-certainty, and every recognised target is expected to score its full 15 points.
+\end{prop}
+
+\begin{proof}
+The joint density is
+$f(E,N)=\frac{1}{2\pi\sigma^2}\exp\bigl(-\frac{E^2+N^2}{2\sigma^2}\bigr)$.
+Substituting polar coordinates $E=d\cos\beta$, $N=d\sin\beta$ (Jacobian $d$):
+\[
+P(d>r)=\int_0^{2\pi}\!\!\int_r^{\infty}\frac{1}{2\pi\sigma^2}\,
+e^{-d^2/2\sigma^2}\,d\;\mathrm{d}d\,\mathrm{d}\beta
+=\int_r^{\infty}\frac{d}{\sigma^2}\,e^{-d^2/2\sigma^2}\,\mathrm{d}d
+=e^{-r^2/2\sigma^2}.
+\]
+Insert $r=50$ and $\sigma\in\{7,15\}$ for the numbers. The assumptions (independent,
+zero-mean, Gaussian, self-estimate $e$ used as $\sigma$) are stated explicitly; if
+measured residuals turn out heavy-tailed, the conservative $\sigma=15$ variant is the
+one to quote.
+\end{proof}
+
+The \emph{time-first} preliminary rule also turns the latency design of
+Section~\ref{sec:tracking} into a direct competitive edge: rankings compare completion
+time before accuracy, and this system needs only $N=3$ frames plus one transmit period
+from first sight to an ACTIVE report --- the queue-length-$\le1$ construction
+guarantees that number does not inflate under load.
+
+\section{Probabilistic Guarantees for Confirmation and Tracking}\label{sec:tracking}
+
+\begin{defn}[Containment confirmation]
+For a detected marker box $M$ and car box $V$, the containment is
+$C=|M\cap V|/|M|$. A frame is ``confirmed'' when $C\ge\tau$ (default $0.8$) and both
+detections clear their confidence thresholds.
+\end{defn}
+
+\begin{prop}[False-track suppression]\label{prop:falsetrack}
+Suppose spurious single-frame confirmations at a fixed image location occur
+independently with probability $p$. Within a window of $k$ frames, the probability that
+some run of $N$ consecutive spurious confirmations occurs (i.e., a false target is
+promoted) satisfies
+\[
+P_{\mathrm{false}}\;\le\;(k-N+1)\,p^{\,N}.
+\]
+Example: $p=0.05$, $N=3$, $k=100$ frames give
+$P_{\mathrm{false}}\le 98\times1.25\times10^{-4}\approx1.2\%$; a real target, by
+contrast, is locked after just $N$ consecutive visible frames and then tolerates up to
+\texttt{max\_misses} dropouts.
+\end{prop}
+
+\begin{proof}
+A run of length $N$ can start at $k-N+1$ positions; each fixed start is a run of $N$
+independent spurious confirmations, probability $p^N$. Apply the union bound.
+\end{proof}
+
+\emph{Bounded latency.} FrameSource keeps only the newest frame and the processing loop
+consumes it atomically, so the number of unprocessed frames in the system is always
+$\le1$; end-to-end latency is bounded by one frame-processing time plus one capture
+period, independent of the source frame rate --- under load, the system degrades its
+\emph{sampling rate}, never its \emph{freshness}.
+
+\section{System Invariants}\label{sec:invariants}
+
+\begin{enumerate}
+\item \textbf{Single source of truth.} The scan orientation $(\theta,\psi,\phi)$ is one
+set of configuration values
+(\texttt{gimbal.scan\_pitch\_deg / scan\_yaw\_deg / scan\_roll\_deg}) feeding both
+(a) the MAVLink gimbal command and (b) the geometry
+\eqref{eq:axes}--\eqref{eq:ray}; command and geometry cannot disagree by construction.
+A protocol restriction (the \texttt{manager} command has no roll field) is enforced by
+a fail-fast check at startup.
+\item \textbf{Validity gating.} While the gimbal is ROI-locked its true angles are
+unknown (open loop, no feedback), so all estimates are nulled --- when the premise
+``attitude is known'' of Proposition~\ref{prop:intersect} fails, the system chooses to
+output nothing.
+\item \textbf{IDLE, not silence.} With no target, rate-limited IDLE messages preserve
+link semantics: the ground station can distinguish ``no target'' from ``system down''.
+\item \textbf{Single best target.} Only the highest-confidence confirmed track is
+reported, removing multi-target ambiguity downstream.
+\end{enumerate}
+
+\appendix
+\section{Config Keys $\leftrightarrow$ Symbols}
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}llll@{}}
+\toprule
+Config key / constant & Symbol & Default & Where \\
+\midrule
+\texttt{gimbal.scan\_pitch\_deg} & $\theta$ & $-90^\circ$ & \texttt{config.yaml} \\
+\texttt{gimbal.scan\_yaw\_deg} & $\psi$ & $0^\circ$ & \texttt{config.yaml} \\
+\texttt{gimbal.scan\_roll\_deg} & $\phi$ & $0^\circ$ & \texttt{config.yaml} \\
+\texttt{min/max\_operating\_altitude\_m} & $h$ range & $60/120$ m & \texttt{LocatorConfig} \\
+\texttt{assumed\_level\_error\_deg} & $\delta_{\mathrm{lvl}}$ & $3^\circ$ & \texttt{LocatorConfig} \\
+\texttt{heading\_error\_deg} & $\delta_{\mathrm{hdg}}$ & $3^\circ$ & \texttt{LocatorConfig} \\
+\texttt{gimbal\_pitch\_error\_deg} & $\delta_{\theta}$ & $2^\circ$ & \texttt{LocatorConfig} \\
+\texttt{gimbal\_yaw\_error\_deg} & $\delta_{\psi}$ & $2^\circ$ & \texttt{LocatorConfig} \\
+\texttt{altitude\_error\_ratio} & $\rho$ & $0.03$ & \texttt{LocatorConfig} \\
+\texttt{base\_error\_m} & $e_0$ & $3$ m & \texttt{LocatorConfig} \\
+\texttt{edge\_margin\_ratio} & edge band & $0.08$ & \texttt{LocatorConfig} \\
+\texttt{min\_ground\_ray\_down\_component} & $\varepsilon$ & $10^{-6}$ & \texttt{LocatorConfig} \\
+\texttt{confirm.min\_containment} & $\tau$ & $0.8$ & \texttt{config.yaml} \\
+\texttt{track.confirm\_frames} & $N$ & $3$ & \texttt{config.yaml} \\
+\texttt{track.max\_misses} & --- & $5$ & \texttt{config.yaml} \\
+\texttt{EARTH\_RADIUS\_M} & $R$ & $6\,378\,137$ m & \texttt{locator.py} \\
+\bottomrule
+\end{tabular}
+\caption{Every symbol in this document mapped to its configuration key. The theory
+\emph{is} the implementation: each formula has a line-for-line counterpart in
+\texttt{geolocate/locator.py}.}
+\end{table}
+
+\end{document}

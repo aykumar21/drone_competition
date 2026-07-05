@@ -1,0 +1,836 @@
+% !TEX program = xelatex
+% 2026 Presidential Cup Drone Competition — venue geo-intelligence and priority-aware path planning
+% Build: latexmk -xelatex path-planning-en.tex
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{fontspec}
+\usepackage{xeCJK}
+\setCJKmainfont{Noto Serif CJK TC}
+\setCJKsansfont{Noto Sans CJK TC}
+\setCJKmonofont{Noto Sans CJK TC}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,decorations.pathreplacing}
+\usepackage{float}
+\usepackage{booktabs}
+\usepackage{caption}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage[unicode,colorlinks=true,linkcolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+
+\newtheorem{prop}{Proposition}[section]
+\newtheorem{lem}[prop]{Lemma}
+\newtheorem{defn}[prop]{Definition}
+\newtheorem{thm}[prop]{Theorem}
+
+\tikzset{
+  blk/.style={draw=black!70, rounded corners=2pt, align=center, minimum height=8mm, inner sep=2.2mm, fill=blue!8, font=\small},
+  dat/.style={draw=black!60, align=center, inner sep=1.8mm, fill=orange!15, rounded corners=1pt, font=\small},
+  arr/.style={-{Stealth[length=2.6mm]}, thick},
+  lbl/.style={font=\footnotesize},
+}
+
+\title{\textbf{2026 Presidential Cup Drone Competition\\
+Venue Geo-Intelligence and Priority-Aware Path Planning}\\
+\large Official coordinates, web cross-validation, TWD97 conversion,\\
+priority search theory and algorithm design --- with proofs and worked numbers}
+\author{uav-target-locator project}
+\date{July 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This document consolidates every venue coordinate published in the
+\textbf{Presidential Cup Drone Competition ``UAV Key Technology Challenge''
+rulebook}~\cite{rulebook} (takeoff/landing-zone corners, the six vertices of the
+preliminary flight area, and a WGS84$\leftrightarrow$TWD97 reference pair),
+cross-validates the real venue --- the \textbf{Asia UAV AI Innovation
+Application R\&D Center} in Puzi City, Chiayi County --- against OpenStreetMap
+geocoding, and implements the TWD97 (TM2) projection, verified against the
+rulebook's reference point to $0.41$ m. On this geodetic frame we formalize the
+preliminary round (10 min, identify one target, time-ranked) as
+\textbf{expected-time-to-first-detection minimization} and the final round
+(30 min, 10 targets, tiered scoring) as a \textbf{budgeted prize-collecting
+route (orienteering) problem}, introduce a three-level lexicographic priority
+model (safety $\succ$ expected score $\succ$ time), and give matching
+algorithms: a $p/t$-index greedy sweep for the preliminary (with an
+interchange-argument optimality proof) and marginal-utility-density greedy
+insertion + 2-opt + receding-horizon Bayesian replanning for the final.
+All key constants (operating altitude band $61$--$67$ m, effective swath
+$81$ m, speed limit, return-guard time $T_{\mathrm{abort}}\approx7.3$ min)
+are derived from sensor geometry and venue dimensions, with worked numbers
+and proofs.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+%=====================================================================
+\section{Venue geo-intelligence}
+%=====================================================================
+
+\subsection{Official coordinates (rulebook)}
+
+Page 4 of the rulebook~\cite{rulebook} lists the four WGS84 corners of the
+\textbf{takeoff/landing zone}, page 10 the six vertices of the
+\textbf{preliminary flight area} (yellow zone), and page 9 a
+WGS84$\leftrightarrow$TWD97 reference pair. The venue is the
+\textbf{Asia UAV AI Innovation Application R\&D Center}
+(No.\ 52-16, Sec.\ 2, Xuefu Rd., Puzi City, Chiayi County; ``the Center'').
+The flight altitude is restricted to \textbf{200--400 ft} AGL
+($61.0$--$121.9$ m).
+
+All planar coordinates in this document use \textbf{TWD97 / TM2}
+(EPSG:3826) as the planning frame (\S\ref{sec:twd97}), with the rulebook
+reference point
+$O=(23.450726^\circ\mathrm{N},\,120.286136^\circ\mathrm{E})
+ =(177064.1,\,2594375.6)_{\mathrm{TWD97}}$
+as the relative origin; ``relative'' below means
+$(x,y)=(E-E_O,\,N-N_O)$ in metres.
+
+\begin{table}[H]
+\centering\small
+\caption{Takeoff/landing-zone corners (rulebook values) and our conversion.
+Measured sides $254\times71$ m, consistent with the $245\times65$ m annotated
+in the rulebook's site map (rounded there).}
+\begin{tabular}{clcc}
+\toprule
+Corner & WGS84 (lat, lon) & TWD97 $(E,N)$ & relative $(x,y)$ m\\
+\midrule
+$C_1$ & 23.451915, 120.286446 & (177096.4, 2594507.1) & $(+32.3,\ +131.5)$\\
+$C_2$ & 23.452011, 120.285761 & (177026.5, 2594518.1) & $(-37.6,\ +142.5)$\\
+$C_3$ & 23.449746, 120.285365 & (176984.8, 2594267.5) & $(-79.3,\ -108.1)$\\
+$C_4$ & 23.449646, 120.286061 & (177055.8, 2594256.0) & $(-8.3,\ -119.6)$\\
+\midrule
+center $H$ & $\approx$ 23.450831, 120.285909 & (177040.9, 2594387.2) & $(-23.2,\ +11.6)$\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[H]
+\centering\small
+\caption{Preliminary flight-area vertices in counter-clockwise order
+(subscripts are the rulebook's listing order). Area $0.947\ \mathrm{km}^2$,
+perimeter $4418$ m, bounding box $1744\times857$ m (matches the
+``$1.7$ k $\times$ 600 m'' annotation on rulebook Fig.~8).}
+\begin{tabular}{clcc}
+\toprule
+Vertex & WGS84 (lat, lon) & relative $(x,y)$ m & edge to next\\
+\midrule
+$V_2$ & 23.45174, 120.27314 & $(-1327.3,\ +118.9)$ & 777.7 m\\
+$V_6$ & 23.45044, 120.28062 & $(-563.8,\ -28.9)$ & 789.1 m\\
+$V_4$ & 23.44928, 120.28824 & $(+214.2,\ -161.2)$ & 584.7 m\\
+$V_3$ & 23.45424, 120.29020 & $(+417.2,\ +387.1)$ & 883.2 m\\
+$V_5$ & 23.45564, 120.28169 & $(-451.6,\ +546.5)$ & 800.0 m\\
+$V_1$ & 23.45695, 120.27399 & $(-1237.5,\ +695.5)$ & 583.5 m\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Rulebook page 11 states that the \textbf{target zone (red) lies on the west
+side of the flight area}; the preliminary targets are 3 stationary
+highway-authority-approved cars, each with an $80\times80$ cm red-and-white
+X marker on the roof. For the final (page 14), the flight area lies within a
+\textbf{5 km radius} of the Center (announced one day before the final), with
+\textbf{10 targets: 7 inside the flight area and 3 outside it within a 300 m
+band}, of three types: civilian cars (with marker), transport vehicles
+(Humvee/Jeep), and inflatable amphibious armored-vehicle mock-ups.
+
+\subsection{Cross-validation against web sources}
+\label{sec:crosscheck}
+
+Geocoding the Center's name via OpenStreetMap Nominatim returns a unique
+result~\cite{osm}:
+\[
+(23.4506680^\circ\mathrm{N},\ 120.2870651^\circ\mathrm{E}),
+\]
+display name ``亞洲無人機AI創新應用研發中心, 52之16, 學府路二段, 大葛里,
+朴子市, 嘉義縣''. In relative coordinates this is $(+94.9,\,-6.9)$ m ---
+about \textbf{120 m east of the takeoff-zone center}, exactly the innovation-base
+building east of the runway in the rulebook's site map (Fig.~4), and the
+address matches the rulebook, the Center's website~\cite{spacechiayi} and
+Wikipedia~\cite{wiki}. Three independent sources agree, so the rulebook
+coordinates are confirmed as the real venue; no correction is needed.
+
+\subsection{TWD97 (TM2) conversion and reference-point check}
+\label{sec:twd97}
+
+The rulebook requires \textbf{submitted coordinates in TWD97}, while the
+onboard pipeline outputs WGS84 (lat/lon of
+\texttt{CAMERA\_TRACKING\_GEO\_STATUS}), so the conversion is part of the
+competition workflow. TWD97 planar coordinates use a 2-degree-zone transverse
+Mercator (TM2): GRS80 ellipsoid ($a=6378137$ m, $1/f=298.257222101$),
+central meridian $\lambda_0=121^\circ$E, scale factor $k_0=0.9999$, false
+easting $250{,}000$ m. We implement the standard series (Snyder):
+\begin{align}
+E &= E_0 + k_0 N \Big(A + (1-T+C)\tfrac{A^3}{6}
+      + (5-18T+T^2+72C-58e'^2)\tfrac{A^5}{120}\Big),\\
+N_{\mathrm{coord}} &= k_0\Big(M + N\tan\varphi\big(\tfrac{A^2}{2}
+      + (5-T+9C+4C^2)\tfrac{A^4}{24}
+      + (61-58T+T^2+600C-330e'^2)\tfrac{A^6}{720}\big)\Big),
+\end{align}
+with $A=(\lambda-\lambda_0)\cos\varphi$, $T=\tan^2\varphi$,
+$C=e'^2\cos^2\varphi$, $N$ the prime-vertical radius of curvature and $M$ the
+meridian arc.
+
+\textbf{Verification}: the rulebook reference point $(23.450726,120.286136)$
+maps to $(177064.103,\ 2594375.590)$ versus the rulebook's
+$(177063.6944,\ 2594375.6193)$ --- a difference of $(+0.41,\ -0.03)$ m,
+consistent with the frame/plate drift between current-epoch WGS84 and TWD97
+(ITRF94@1997.0), and far below the strictest 50 m scoring tier. A seven-parameter
+transformation (NLSC) can be added if centimetre accuracy is ever needed.
+
+\subsection{Site map}
+
+\begin{figure}[H]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[scale=6]
+  % flight polygon
+  \draw[fill=yellow!12, draw=yellow!55!black, very thick]
+    (-1.327,0.119) -- (-0.564,-0.029) -- (0.214,-0.161) -- (0.417,0.387)
+    -- (-0.452,0.546) -- (-1.238,0.695) -- cycle;
+  % assumed red target zone (west part, clipped at x=-0.5)
+  \draw[fill=red!16, draw=red!60!black, thick, dashed]
+    (-1.327,0.119) -- (-0.564,-0.029) -- (-0.5,-0.040)
+    -- (-0.5,0.555) -- (-1.238,0.695) -- cycle;
+  % serpentine sweep sketch inside red zone
+  \draw[red!60!black, thick, -{Stealth[length=2.2mm]}]
+    (-0.56,0.03) -- (-1.25,0.17) -- (-1.25,0.25) -- (-0.57,0.11)
+    -- (-0.58,0.19) -- (-1.26,0.33) -- (-1.26,0.41) -- (-0.59,0.27);
+  % launch zone
+  \draw[fill=green!22, draw=green!45!black, thick]
+    (0.032,0.132) -- (-0.038,0.142) -- (-0.079,-0.108) -- (-0.008,-0.120) -- cycle;
+  % building (OSM)
+  \fill[black] (0.095,-0.007) circle (0.012);
+  % transit arrow launch -> red zone
+  \draw[arr, blue!60!black] (-0.06,0.01) -- (-0.48,0.02);
+  % vertex dots + labels
+  \foreach \x/\y/\n/\a in {-1.327/0.119/$V_2$/west, -0.564/-0.029/$V_6$/south,
+      0.214/-0.161/$V_4$/south, 0.417/0.387/$V_3$/east,
+      -0.452/0.546/$V_5$/north, -1.238/0.695/$V_1$/north}{
+    \fill[yellow!45!black] (\x,\y) circle (0.012);
+    \node[lbl, anchor=\a, yellow!35!black] at (\x,\y) {\n};}
+  % labels
+  \node[lbl, red!60!black, align=center] at (-0.9,0.62)
+    {target zone (west, inferred from rulebook Fig.~8)\\3 cars with $80{\times}80$ cm red-X roof markers};
+  \node[lbl, yellow!35!black, align=center] at (0.02,0.47)
+    {preliminary flight area $0.947~\mathrm{km}^2$};
+  \node[lbl, green!35!black, anchor=west] at (0.05,0.10)
+    {launch zone $254{\times}71$ m};
+  \node[lbl, anchor=west] at (0.115,-0.007) {Center building (OSM)};
+  \node[lbl, blue!60!black] at (-0.27,0.07) {ingress $\approx400$ m};
+  % scale bar + north
+  \draw[very thick] (-0.1,-0.32) -- node[lbl, below]{500 m} (0.4,-0.32);
+  \draw[very thick] (-0.1,-0.34) -- (-0.1,-0.30); \draw[very thick] (0.4,-0.34) -- (0.4,-0.30);
+  \draw[arr] (0.6,-0.36) -- node[lbl, right]{N} (0.6,-0.24);
+\end{tikzpicture}}
+\caption{Preliminary venue map (TWD97, to scale; origin = rulebook reference
+point $O$). Yellow hexagon = flight area; red = target zone (the rulebook only
+says ``west side''; the dashed extent is our working assumption of roughly the
+western half, to be corrected on site); green = launch zone; black dot =
+OSM-geocoded Center building. The red serpentine sketches the sweep lanes of
+\S\ref{sec:coverage}.}
+\label{fig:map}
+\end{figure}
+
+%=====================================================================
+\section{Sensor geometry and operating altitude band}
+\label{sec:sensor}
+%=====================================================================
+
+The detection pipeline (RT-DETR, input $N_{\mathrm{det}}=1280$ px) must
+recognize two object classes: cars (length $\approx4.6$ m) and the
+$s_{\mathrm{obj}}=0.8$ m roof marker. The GoPro captures in Linear mode
+($1920\times1080$; nominal HFOV $\theta_H=87^\circ$ used here --- the
+calibrated \texttt{gopro\_intrinsics.json} values govern in production).
+Vertical FOV $\theta_V=2\arctan(\tan(\theta_H/2)\cdot 9/16)=56.2^\circ$.
+The nadir ground footprint at altitude $h$ is
+\begin{equation}
+W(h)=2h\tan\frac{\theta_H}{2},\qquad L(h)=2h\tan\frac{\theta_V}{2}.
+\label{eq:footprint}
+\end{equation}
+
+\begin{prop}[Detection altitude ceiling]\label{prop:hmax}
+Requiring an object to span $\ge s_{\min}$ pixels in the detector input
+implies
+\begin{equation}
+h \;\le\; h_{\max}(s_{\min})
+  \;=\; \frac{s_{\mathrm{obj}}\,N_{\mathrm{det}}}{2\,s_{\min}\tan(\theta_H/2)}.
+\end{equation}
+\end{prop}
+\begin{proof}
+At nadir, one ground metre spans $N_{\mathrm{det}}/W(h)$ px, so the object
+spans $s_{\mathrm{px}}=s_{\mathrm{obj}}N_{\mathrm{det}}/(2h\tan(\theta_H/2))$,
+monotone decreasing in $h$; solving $s_{\mathrm{px}}\ge s_{\min}$ for $h$
+gives the bound.
+\end{proof}
+
+For the marker, $h_{\max}(8\,\mathrm{px})=67.4$ m and
+$h_{\max}(6\,\mathrm{px})=89.9$ m. The regulatory floor is 200 ft $=61.0$ m,
+so \textbf{the altitude band for reliable marker recognition is only
+$61$--$67$ m} (8 px criterion); the car itself spans $25$--$51$ px anywhere
+in the legal band.
+
+\begin{table}[H]
+\centering\small
+\caption{Sensor geometry vs.\ altitude (HFOV $87^\circ$, capture
+$1920\times1080$, detector input 1280 px).}
+\begin{tabular}{rrrrrr}
+\toprule
+$h$ (m) & swath $W$ (m) & along $L$ (m) & GSD (cm/px) & marker (px) & car (px)\\
+\midrule
+ 61 & 115.8 &  65.1 &  6.0 & 8.8 & 50.9\\
+ 65 & 123.4 &  69.4 &  6.4 & 8.3 & 47.7\\
+ 80 & 151.8 &  85.4 &  7.9 & 6.7 & 38.8\\
+100 & 189.8 & 106.8 &  9.9 & 5.4 & 31.0\\
+122 & 231.5 & 130.2 & 12.1 & 4.4 & 25.4\\
+\bottomrule
+\end{tabular}
+\label{tab:sensor}
+\end{table}
+
+\paragraph{Effective swath and lane spacing.}
+Residual edge distortion and the confirmation rule (marker box sufficiently
+contained in a car box) make the frame edges unreliable; we keep the central
+$70\%$: $W_{\mathrm{eff}}=0.7\,W(61\,\mathrm{m})=81$ m as the boustrophedon
+lane spacing, leaving a $35$ m overlap so every point is seen at least once
+in the central band.
+
+\paragraph{Speed limit (motion blur).}
+With exposure $t_e$, blur is $v\,t_e$; requiring blur $<1$ GSD gives
+$v \le \mathrm{GSD}/t_e$. At $h=61$ m and $t_e=1/240$ s,
+$v\le 0.060\times240=14.4$ m/s; we cruise at $v=10$ m/s for margin.
+
+\paragraph{Oblique viewing (out-of-zone finals targets).}
+Viewing a target at horizontal offset $d$ from inside the boundary with
+gimbal tilt $\theta$, slant range $r=\sqrt{h^2+d^2}$ shrinks pixels as $1/r$:
+at $d=300$ m the marker is only $1.7$--$1.8$ px (unreadable), while a car
+still spans $\approx10$ px (detectable; large types classifiable).
+Localization error amplification: Proposition~\ref{prop:oblique}.
+
+%=====================================================================
+\section{Mission model and scoring}
+\label{sec:model}
+%=====================================================================
+
+\subsection{Preliminary: minimize expected time to first target}
+
+Preliminary scoring: ``\textbf{correctly identify and localize one target and
+return successfully} to enter the ranking; ranking is \textbf{time first,
+accuracy second}.'' Flight window $T=10$ min. The objective is
+\begin{equation}
+\min\ \mathbb{E}[T_{\mathrm{first}}]
+\quad\text{s.t.}\quad
+T_{\mathrm{first}}+\tau_{\mathrm{home}}+\Delta \le T,
+\label{eq:prelim-obj}
+\end{equation}
+where $T_{\mathrm{first}}$ is the time of identification, lock and reported
+fix, $\tau_{\mathrm{home}}$ the return time and $\Delta$ a safety margin.
+Accuracy only breaks ties, and our nadir localization error budget
+($10$--$15$ m, see the mission-day report~\cite{missionstory}) sits far below
+the 50 m tier, so \textbf{time is the only optimization axis}.
+
+\subsection{Final: budgeted prize-collecting route (orienteering)}
+
+Final scoring (rulebook p.~13):
+\begin{equation}
+\mathrm{ID}_{\mathrm{total}}
+ = \sum_{i=1}^{N}\Big(\gamma_i+\frac{\gamma_i}{5}\,\varepsilon_i\Big),
+ \qquad N=10,\ \
+\gamma_i=\begin{cases}5,&\text{identified}\\0,&\text{missed}\end{cases}
+\label{eq:idtotal}
+\end{equation}
+\begin{equation}
+\varepsilon_i=\begin{cases}
+10,& e_i\le 50\,\mathrm{m}\\ 8,& e_i\le 100\,\mathrm{m}\\
+ 6,& e_i\le 150\,\mathrm{m}\\ 4,& e_i\le 200\,\mathrm{m}\\
+ 2,& e_i\le 250\,\mathrm{m}\\ 0,&\text{otherwise}
+\end{cases}
+\end{equation}
+i.e.\ each identified target contributes $5+\varepsilon_i \le 15$ points,
+$\mathrm{ID}_{\max}=150$. The challenge class adds a GNSS-denied navigation
+score $T_{\mathrm{total}}=\sum_j T_j R_j\le 90$ ($T_j$ = whole minutes of
+GNSS-denied flight $\times3$, $R_j$ = return-success indicator); the general
+class scores $\mathrm{ID}_{\mathrm{total}}$ only. This project competes in
+the GNSS-available general class; the challenge class differs only in the
+multi-sortie outer loop of \S\ref{sec:algo-final} (fly the full 30 minutes,
+and always return successfully).
+
+\subsection{Expected utility}
+
+For a candidate target $i$ (or a cell with a target prior), define
+\begin{equation}
+u_i \;=\; P_{\mathrm{ID}}(i)\,\big(5+\mathbb{E}[\varepsilon_i]\big),
+\label{eq:utility}
+\end{equation}
+with $P_{\mathrm{ID}}$ from sensor geometry (Table~\ref{tab:sensor}, oblique
+pixel counts) and detector performance per class, and
+$\mathbb{E}[\varepsilon]$ from the localization error model. In-zone nadir
+observation gives $\mathbb{E}[\varepsilon]\approx10$; out-of-zone 300 m
+oblique observation degrades to $\mathbb{E}[\varepsilon]\approx6$--$8$
+(Proposition~\ref{prop:oblique}).
+
+%=====================================================================
+\section{Three-level lexicographic priority model}
+\label{sec:priority}
+%=====================================================================
+
+\begin{defn}[Priority levels]\label{def:priority}
+At every decision point the planner resolves choices lexicographically
+(higher levels strictly dominate):
+\begin{itemize}
+\item[$L_0$] \textbf{Safety and compliance (hard constraints)}: never leave
+  the flight-area boundary, hold altitude in $[61.0,121.9]$ m, the return
+  guard (Proposition~\ref{prop:rth}), battery reserve $\ge25\%$. Actions
+  violating $L_0$ are removed from the action set (rulebook: leaving the
+  area terminates the sortie with no score).
+\item[$L_1$] \textbf{Expected score}: maximize the collected $\sum u_i$
+  (in the preliminary this degenerates to maximizing the probability flow of
+  ``finding the first target'', \S\ref{sec:algo-prelim}).
+\item[$L_2$] \textbf{Time}: among equal-$L_1$ options prefer the faster
+  (the preliminary ranking rule; final ties break on total mission time).
+\end{itemize}
+\end{defn}
+
+\subsection{Prior probability map (cell priorities)}
+
+Decompose the flight area into cells (segments of $W_{\mathrm{eff}}$-wide
+lanes in practice). The prior $p_c$ of cell $c$ is weighted by intelligence:
+(i) the rulebook puts the target zone on the west side $\Rightarrow$
+concentrate mass in the western red zone; (ii) cars must be drivable-in
+$\Rightarrow$ paved ground, roadside and open areas outweigh fields/water;
+(iii) finals out-of-zone targets $\Rightarrow$ dedicated oblique observation
+stations along the boundary facing the 300 m band. After a clean pass without
+a detection, update Bayesianly:
+
+\begin{prop}[Bayesian discounting]\label{prop:bayes}
+Let a cell hold a target with prior $p$ and let a clean sweep detect it with
+probability $1-\beta$ ($\beta$ = miss rate). After a sweep without detection,
+\begin{equation}
+p^{+} \;=\; \frac{p\,\beta}{1-p(1-\beta)}\;<\;p .
+\end{equation}
+\end{prop}
+\begin{proof}
+Let $A$ = target present, $D^c$ = swept without detection.
+$\Pr[D^c\mid A]=\beta$, $\Pr[D^c\mid A^c]=1$. Bayes gives
+$p^{+}= p\beta/(p\beta+(1-p)) = p\beta/(1-p(1-\beta))$.
+Since $\beta<1$, the numerator is $<p$ and the denominator $>p\beta$,
+hence $p^{+}<p$.
+\end{proof}
+
+\subsection{Target-type priorities (final)}
+
+Example weights from Eq.~\eqref{eq:utility} for the three types under the two
+geometries (tune with measured detector performance):
+
+\begin{table}[H]
+\centering\small
+\caption{Expected utilities of finals target types. The oblique column
+assumes boundary distance $d=300$ m at $h=100$ m (tilt $71.6^\circ$, slant
+316 m, car $\approx10$ px).}
+\begin{tabular}{lcccc}
+\toprule
+Type & Geometry & $P_{\mathrm{ID}}$ & $\mathbb{E}[\varepsilon]$ & utility $u$\\
+\midrule
+Civilian car + marker & in-zone nadir & 0.90 & 10 & \textbf{13.5}\\
+Armored-vehicle mock-up (large, distinctive) & in-zone nadir & 0.85 & 10 & 12.8\\
+Humvee/Jeep (camouflaged) & in-zone nadir & 0.75 & 10 & 11.3\\
+Armored-vehicle mock-up & out-of-zone oblique & 0.60 & 7 & 7.2\\
+Humvee/Jeep & out-of-zone oblique & 0.45 & 7 & 5.4\\
+Civilian car + marker (marker 1.7 px, unreadable) & out-of-zone oblique & 0.15 & 7 & 1.8\\
+\bottomrule
+\end{tabular}
+\label{tab:typeutil}
+\end{table}
+
+Immediate corollary: \textbf{all 7 in-zone targets outrank the 3 out-of-zone
+ones}; boundary stations are inserted only after in-zone coverage is done and
+time remains, aimed preferentially at likely large-vehicle locations.
+
+%=====================================================================
+\section{Algorithms}
+\label{sec:algo}
+%=====================================================================
+
+\subsection{Coverage decomposition}
+\label{sec:coverage}
+
+The flight area (or its high-prior subregion) is cut along its long axis into
+boustrophedon lanes spaced $W_{\mathrm{eff}}=81$ m; lanes are segmented into
+cells, each with sweep time $t_c$ (length$/v$) and prior $p_c$. Each lane end
+is a turn costing $\tfrac{\pi}{2}W_{\mathrm{eff}}/v\approx13$ s. For the red
+zone of Fig.~\ref{fig:map} this yields 8 lanes, $7.7$ km of path and a
+$12.8$ min full sweep --- \textbf{longer than the 10 min flight window},
+proving that a brute-force sweep is infeasible in the preliminary and that
+priority ordering is necessary.
+
+\subsection{Preliminary: PRIORITY-SWEEP}
+\label{sec:algo-prelim}
+
+\begin{algorithm}[H]
+\caption{PRIORITY-SWEEP (preliminary: minimize expected time to first target)}
+\label{alg:prelim}
+\begin{algorithmic}[1]
+\Require cells $\{(p_c,t_c)\}$, position $x$, remaining time $T_r$, margin $\Delta$
+\Ensure identify + localize one target, then return
+\State $T_{\mathrm{abort}} \gets T - \max_c \tau(c,H) - \Delta$
+  \Comment{latest moment to abandon the search}
+\While{$t < T_{\mathrm{abort}}$ and unswept cells remain}
+  \State $c^\ast \gets \arg\max_c\; p_c \,/\, (\tau(x,c)+t_c)$
+    \Comment{$L_1$: $p/t$ index including transit}
+  \If{$t+\tau(x,c^\ast)+t_{c^\ast}+\tau(c^\ast,H)+\Delta > T$}
+     \State drop $c^\ast$, re-select; if none feasible \textbf{break}
+     \Comment{$L_0$: return guard}
+  \EndIf
+  \State sweep $c^\ast$ serpentine (gimbal held at nadir $-90^\circ$)
+  \If{tracker locks ($N$ consecutive confirmed marker-on-car frames)}
+     \State hover $t_{\mathrm{svc}}\approx5$ s for the median fix, report via
+       MAVLink, convert to TWD97
+     \State \Return straight-line return to $H$
+  \EndIf
+  \State $p_{c^\ast} \gets$ update by Prop.~\ref{prop:bayes}; $x \gets$ exit of $c^\ast$
+\EndWhile
+\State \Return straight-line return to $H$
+  \Comment{a successful return is required even without a lock}
+\end{algorithmic}
+\end{algorithm}
+
+With $v=10$ m/s, the farthest cell at the west end
+($\max\tau_{\mathrm{home}}\approx1350\,\mathrm{m}/v=2.2$ min) and
+$\Delta=0.5$ min, $T_{\mathrm{abort}}\approx 7.3$ min.
+If the 3 cars are uniformly placed in the red zone, by
+Proposition~\ref{prop:orderstat} only $1/4$ of the sweep is expected before
+the first encounter: ingress $0.7$ + expected search
+$0.25\times12.8=3.2$ + lock $0.1$ + return $\approx1.5$
+$\Rightarrow$ \textbf{expected mission time $\approx5.5$ min}, inside the
+10 min window with $P_{95}$ margin.
+
+\subsection{Final: PC-OP-RH (prize-collecting + receding horizon)}
+\label{sec:algo-final}
+
+\begin{algorithm}[H]
+\caption{PC-OP-RH (final: maximize expected score within budget $T$, multi-sortie)}
+\label{alg:final}
+\begin{algorithmic}[1]
+\Require flight area $\mathcal{P}$ (announced the day before), prior map,
+  station set $\mathcal{V}$ (in-zone cells $\cup$ boundary oblique stations),
+  $T=30$ min
+\While{remaining window $\ge$ minimum sortie time}
+  \State route $R \gets [H, H]$
+  \Repeat \Comment{greedy insertion}
+    \State for every unrouted station $v$ and insertion slot $k$:
+      $\rho(v,k) \gets \Delta u_v / \Delta t(v,k)$
+    \State insert the maximal-$\rho$ pair that keeps
+      $\mathrm{len}(R)/v + \sum t_{\mathrm{svc}} \le T_r-\Delta$
+  \Until{no feasible insertion}
+  \State 2-opt / Or-opt to remove crossings and shorten $\mathrm{len}(R)$
+    \Comment{$L_2$: same score, less time}
+  \State fly $R$; after each leg:
+  \State \quad discount swept cells by Prop.~\ref{prop:bayes};
+     confirmed targets get $u\gets0$ and are reported (WGS84$\to$TWD97)
+  \State \quad on events (new candidate, confirmation, wind/battery change)
+     \textbf{replan} from the current pose (receding horizon)
+  \State return and land in the launch zone; swap battery, next sortie
+\EndWhile
+\end{algorithmic}
+\end{algorithm}
+
+Recommended two-tier strategy for the 30 min budget:
+\textbf{tier 1} surveys at $h=100$--$122$ m (swath $232$ m, effective
+$162$ m, coverage rate $1620\ \mathrm{m^2/s}$; a
+$0.95\ \mathrm{km^2}$-class in-zone area takes $\approx10$ min) detecting
+\emph{cars} only; \textbf{tier 2} treats candidates as stations, ranks them
+by Table~\ref{tab:typeutil}, and descends to $61$--$65$ m for nadir
+marker/type confirmation and localization ($\approx40$ s per station
+including transit). Ten candidates take $\approx7$ min; total
+$\approx17$ min $<30$ min, leaving $>10$ min for boundary oblique stations
+against the 3 out-of-zone targets. The challenge class uses the same
+structure with the outer sortie loop also maximizing flown whole minutes
+(the $T_j\times R_j$ term) --- returning a minute early to secure $R_j=1$
+dominates.
+
+\subsection{Return guard (all modes)}
+
+At any time, an action $a$ (fly to a station and service it) is admissible
+only if
+\begin{equation}
+t + \tau(x, a) + t_{\mathrm{svc}}(a) + \tau(a, H) + \Delta \;\le\; T,
+\label{eq:rth}
+\end{equation}
+otherwise the planner forces ``straight-line return to $H$''. $\Delta$
+absorbs wind, localization error and the judge's call that ``reaching the
+launch-zone airspace counts as a successful return''.
+
+\subsection{Interface to the onboard system}
+
+The planner emits a Mission Planner-loadable waypoint file (QGC WPL 110):
+lane endpoints + altitude + cruise speed; the onboard
+\texttt{uav-target-locator} pipeline (detect $\to$ confirm $\to$ track $\to$
+locate $\to$ report) is untouched. Two disciplines: (1) keep the gimbal at
+the configured nadir scan attitude (\texttt{gimbal.scan\_pitch\_deg}$=-90$)
+throughout the sweep --- while ROI-locked the actual angles are unknown and
+geolocation is gated to IDLE (see CLAUDE.md); (2) reported fixes are WGS84
+--- \textbf{convert to TWD97 per \S\ref{sec:twd97} before submission}.
+
+%=====================================================================
+\section{Theoretical properties and proofs}
+\label{sec:theory}
+%=====================================================================
+
+\begin{lem}[Optimality of the $p/t$ index; interchange argument]\label{lem:index}
+Let disjoint cells $c_1,\dots,c_n$ hold a single target with
+$\sum p_i \le 1$ and sweep times $t_i$, with negligible transit. Any sweep
+order $\sigma$ has expected first-detection time
+\[
+\mathbb{E}[T_{\mathrm{first}}(\sigma)]
+ = \sum_{k} p_{\sigma(k)}\Big(\sum_{l<k} t_{\sigma(l)} + \tfrac{1}{2}t_{\sigma(k)}\Big).
+\]
+Sorting by decreasing $p_i/t_i$ is optimal.
+\end{lem}
+\begin{proof}
+Take adjacent cells $i$ (first) and $j$ (second) in the order; swapping them
+affects only their two terms:
+before, $p_i(E+\tfrac{t_i}{2})+p_j(E+t_i+\tfrac{t_j}{2})$;
+after, $p_j(E+\tfrac{t_j}{2})+p_i(E+t_j+\tfrac{t_i}{2})$,
+where $E$ is the accumulated time before the pair. Subtracting,
+\[
+\mathbb{E}_{\mathrm{swap}}-\mathbb{E}_{\mathrm{orig}}
+ = p_i t_j - p_j t_i ,
+\]
+so the swap strictly improves iff $p_j/t_j > p_i/t_i$. Any order with an
+adjacent inversion can be improved; bubble-sorting converges to the
+decreasing-$p/t$ order, and every optimal order is inversion-free, i.e.\ is
+that order.
+\end{proof}
+
+With transit times the problem becomes a routing version of expected search
+time (NP-hard); Algorithm~\ref{alg:prelim} uses the rolling greedy index
+$p_c/(\tau(x,c)+t_c)$ plus 2-opt, and the lemma guarantees the correct
+ordering within a lane where transit is negligible.
+
+\begin{prop}[Free speed-up from multiple targets]\label{prop:orderstat}
+If $k$ targets are i.i.d.\ uniform over the sweep progress $[0,1]$, the
+expected progress before the first encounter is
+$\mathbb{E}[U_{(1)}]=\dfrac{1}{k+1}$.
+\end{prop}
+\begin{proof}
+$\Pr[U_{(1)}>x]=(1-x)^k$, hence
+$\mathbb{E}[U_{(1)}]=\int_0^1 (1-x)^k\,dx = \frac{1}{k+1}$.
+\end{proof}
+Preliminary, $k=3$: a quarter of the sweep in expectation --- the source of
+the $5.5$ min figure of \S\ref{sec:algo-prelim}.
+
+\begin{prop}[Monotone submodularity of coverage utility]\label{prop:submod}
+For a station set $S\subseteq\mathcal{V}$ let
+$f(S)=\sum_c w_c\,\Pr[\text{$c$ covered by at least one station of } S]$
+with cell values $w_c\ge0$. Then $f$ is monotone and submodular.
+\end{prop}
+\begin{proof}
+With independent per-station miss rates $\beta_{v,c}$,
+$f(S)=\sum_c w_c\big(1-\prod_{v\in S}\beta_{v,c}\big)$.
+Monotone: adding $v'$ multiplies each product by $\beta_{v',c}\le1$, so $f$
+does not decrease. Submodular: for $A\subseteq B$, $v'\notin B$,
+\[
+f(A\cup\{v'\})-f(A) = \sum_c w_c(1-\beta_{v',c})\prod_{v\in A}\beta_{v,c}
+\;\ge\; \sum_c w_c(1-\beta_{v',c})\prod_{v\in B}\beta_{v,c}
+= f(B\cup\{v'\})-f(B),
+\]
+since $\prod_{v\in A}\beta_{v,c}\ge\prod_{v\in B}\beta_{v,c}$.
+\end{proof}
+
+\begin{thm}[Approximation guarantees (cited)]\label{thm:approx}
+For budget-constrained monotone submodular maximization, the better of
+``benefit-density greedy'' and ``best single element'' achieves
+$\frac{1}{2}(1-1/e)\cdot\mathrm{OPT}$~\cite{kmn99}; the routed
+(orienteering) version admits an $O(\log \mathrm{OPT})$-approximate
+recursive greedy~\cite{chekuri05}.
+\end{thm}
+The greedy insertion of Algorithm~\ref{alg:final} is the routed form of
+benefit-density greedy, with the receding horizon absorbing Bayesian
+updates; its per-step quality is backed by
+Proposition~\ref{prop:submod} + Theorem~\ref{thm:approx}.
+
+\begin{prop}[Return-guard invariant]\label{prop:rth}
+If every decision point only executes actions satisfying Eq.~\eqref{eq:rth},
+and the ``straight-line return'' action is always available with duration
+$\tau(x,H)$, then the aircraft is back in the launch zone by time $T$.
+\end{prop}
+\begin{proof}
+Induction over decision points with invariant
+$I(t)$: $t+\tau(x(t),H)+\Delta\le T$. Initially at $H$, trivially true.
+If action $a$ executes, Eq.~\eqref{eq:rth} gives, at its end time
+$t'=t+\tau(x,a)+t_{\mathrm{svc}}$, that $t'+\tau(a,H)+\Delta\le T$, i.e.\
+$I(t')$. If no action satisfies Eq.~\eqref{eq:rth}, the planner switches to
+the straight-line return, arriving by $T-\Delta<T$ by $I(t)$. $\Delta>0$
+absorbs wind-induced errors in $\tau$.
+\end{proof}
+
+\begin{prop}[Oblique error amplification]\label{prop:oblique}
+At altitude $h$ with tilt $\theta$ from the vertical, the ground offset is
+$d=h\tan\theta$ and its sensitivity to angular error is
+\[
+\frac{\partial d}{\partial \theta} = \frac{h}{\cos^2\theta}.
+\]
+\end{prop}
+\begin{proof}
+Differentiate $d=h\tan\theta$.
+\end{proof}
+At $h=100$ m, $d=300$ m ($\theta=71.6^\circ$):
+$\partial d/\partial\theta\approx1006$ m/rad --- every $0.5^\circ$ of
+attitude/gimbal error costs $8.7$ m on the ground, and the gimbal is
+open-loop with no feedback; a typical $1^\circ$--$2^\circ$ attitude error
+already costs $17$--$35$ m. This justifies the reduced out-of-zone
+$\mathbb{E}[\varepsilon]\approx7$ in Table~\ref{tab:typeutil}; at nadir
+($\theta\approx0$) the sensitivity is only $h=100$ m/rad, i.e.\ $1$--$3$ m
+for the same error.
+
+%=====================================================================
+\section{Worked numbers}
+\label{sec:numbers}
+%=====================================================================
+
+\subsection{Preliminary: four-block priority example}
+
+Split the red zone (taken as $850\times600$ m) west$\to$east into four equal
+blocks $B_1..B_4$, each 8 lanes and $4.32$ min of sweep. Example priors
+weight ``drivability + proximity to access routes'' (adjust on sight):
+
+\begin{table}[H]
+\centering\small
+\caption{Block priority table and greedy order.
+$\mathbb{E}[T_{\mathrm{first}}]$ follows Lemma~\ref{lem:index}
+(single target, transit neglected).}
+\begin{tabular}{lcccc}
+\toprule
+Block & prior $p$ & $t$ (min) & index $p/t$ (min$^{-1}$) & greedy order\\
+\midrule
+$B_1$ (westmost) & 0.18 & 4.32 & 0.042 & 3\\
+$B_2$ & \textbf{0.34} & 4.32 & \textbf{0.079} & \textbf{1}\\
+$B_3$ & 0.30 & 4.32 & 0.069 & 2\\
+$B_4$ (eastmost) & 0.18 & 4.32 & 0.042 & 4\\
+\midrule
+\multicolumn{5}{l}{naive west$\to$east order:
+$\mathbb{E}[T_{\mathrm{first}}]=8.55$ min;\ \
+priority order $B_2\,B_3\,B_1\,B_4$: $\mathbf{7.34}$ min ($-14\%$)}\\
+\bottomrule
+\end{tabular}
+\label{tab:blocks}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[x=1.6cm,y=1.1cm]
+  \foreach \i/\p/\o in {0/0.18/3, 1/0.34/1, 2/0.30/2, 3/0.18/4}{
+    \pgfmathsetmacro{\shade}{18+\p*120}
+    \draw[fill=red!\shade] (\i,0) rectangle ++(1,2);
+    \node at (\i+0.5,1.35) {$B_{\the\numexpr\i+1}$};
+    \node[font=\footnotesize] at (\i+0.5,0.85) {$p=\p$};
+    \node[font=\footnotesize, white, fill=black!70, rounded corners=1pt,
+      inner sep=1.4pt] at (\i+0.5,0.35) {order \o};}
+  \draw[arr, blue!60!black] (4.35,1.0) -- node[lbl, above]{ingress from launch zone} (4.05,1.0);
+  \node[lbl, anchor=west] at (-0.02,-0.35) {W};
+  \node[lbl, anchor=east] at (4.02,-0.35) {E};
+\end{tikzpicture}
+\caption{Red-zone blocks: priors and greedy visiting order (shade
+$\propto p$). Ingress is from the eastern launch zone, yet greedy opens with
+$B_2$: the index beats the ``on-the-way'' intuition; adding transit to the
+index, $p/(\tau+t)$, changes nothing here since adjacent transits are only
+$\approx0.4$ min.}
+\label{fig:blocks}
+\end{figure}
+
+\subsection{Preliminary time budget}
+
+\begin{table}[H]
+\centering\small
+\caption{Preliminary mission time budget ($v=10$ m/s, $h=61$ m).}
+\begin{tabular}{lrl}
+\toprule
+Item & time & note\\
+\midrule
+Ingress (launch zone $\to$ red-zone east edge) & 0.7 min & $\approx400$ m\\
+Expected search (Prop.~\ref{prop:orderstat}, $k=3$) & 3.2 min & $0.25\times12.8$ min\\
+Lock + report & 0.1 min & $N$-frame track + hover median\\
+Return (mid red zone $\to$ launch zone) & 1.5 min & $\approx900$ m\\
+\midrule
+Expected total & \textbf{5.5 min} & inside 10 min, 4.5 min margin\\
+Latest search abort $T_{\mathrm{abort}}$ & 7.3 min & Eq.~\eqref{eq:rth}, $\Delta=0.5$ min\\
+\bottomrule
+\end{tabular}
+\label{tab:budget}
+\end{table}
+
+\subsection{Final: throughput of the two-tier strategy}
+
+Survey tier at $h=122$ m: coverage rate
+$162\ \mathrm{m}\times10\ \mathrm{m/s}=1620\ \mathrm{m^2/s}$, sweeping a
+$0.95\ \mathrm{km^2}$-class area in $\approx10$ min (cars only; $25$ px is
+ample). Confirmation tier at $h=61$--$65$ m: $\approx40$ s per candidate.
+Ten candidates $\approx7$ min. Total $\approx17$ min, leaving $>10$ min of
+the 30 min budget for boundary oblique stations and revisits. For contrast: a
+single-tier 61 m sweep of the same area takes $19.5$ min with no revisit
+slack, and sweeping the whole 5 km disc ($78.5\ \mathrm{km^2}$) would take
+$27$ h --- the prior map and priorities are not an optimization but a
+feasibility precondition.
+
+%=====================================================================
+\section{Conclusions and pre-race checklist}
+%=====================================================================
+
+\begin{itemize}
+\item Venue coordinates agree across three sources (rulebook, OSM, official
+  address); planning is done in TWD97, with the conversion verified against
+  the rulebook reference point ($0.41$ m).
+\item Operating band $61$--$67$ m (marker $\ge8$ px), lane spacing $81$ m,
+  cruise $10$ m/s, $T_{\mathrm{abort}}=7.3$ min.
+\item Preliminary: Algorithm~\ref{alg:prelim}, expected finish
+  $5.5$ min; final: Algorithm~\ref{alg:final} with the two-tier strategy,
+  in-zone targets first.
+\item The finals flight area is announced one day ahead $\Rightarrow$ the
+  planner is fully parameterized (polygon, priors, stations); rerun that
+  evening to emit the waypoint file.
+\item TODO: replace the nominal HFOV with calibrated intrinsics; correct the
+  red-zone extent and priors from on-site announcements/vision; measure
+  $P_{\mathrm{ID}}$ for Humvee/armored classes (only civilian-car + red-X is
+  currently measured).
+\end{itemize}
+
+%=====================================================================
+\begin{thebibliography}{9}
+\bibitem{rulebook} National Science and Technology Council,
+\emph{Presidential Cup Drone Competition ``UAV Key Technology Challenge''
+Rulebook}, May 29, 2026 (ROC year 115).
+\bibitem{osm} OpenStreetMap Nominatim, query
+``亞洲無人機AI創新應用研發中心'',
+\url{https://nominatim.openstreetmap.org/} (retrieved 2026-07-05):
+$(23.4506680, 120.2870651)$.
+\bibitem{spacechiayi} Asia UAV AI Innovation Application R\&D Center,
+official site, \url{https://spacechiayi.tw/}.
+\bibitem{wiki} Wikipedia:
+\href{https://zh.wikipedia.org/zh-tw/%E4%BA%9E%E6%B4%B2%E7%84%A1%E4%BA%BA%E6%A9%9FAI%E5%89%B5%E6%96%B0%E6%87%89%E7%94%A8%E7%A0%94%E7%99%BC%E4%B8%AD%E5%BF%83}{zh.wikipedia.org
+(article: Asia UAV AI Innovation Application R\&D Center)}.
+\bibitem{missionstory} uav-target-locator project,
+\emph{Onboard Target Geolocation: An Illustrated Mission-Day Record}
+(mission-story-en.pdf), July 2026.
+\bibitem{koopman} B.~O. Koopman, \emph{Search and Screening},
+OEG Report No.~56, 1946.
+\bibitem{kmn99} S.~Khuller, A.~Moss, J.~Naor,
+``The budgeted maximum coverage problem,''
+\emph{Information Processing Letters} 70(1):39--45, 1999.
+\bibitem{chekuri05} C.~Chekuri, M.~P\'al,
+``A recursive greedy algorithm for walks in directed graphs,''
+\emph{Proc.\ IEEE FOCS}, 2005.
+\bibitem{golden87} B.~Golden, L.~Levy, R.~Vohra,
+``The orienteering problem,''
+\emph{Naval Research Logistics} 34(3):307--318, 1987.
+\bibitem{choset01} H.~Choset,
+``Coverage for robotics --- a survey of recent results,''
+\emph{Annals of Mathematics and Artificial Intelligence} 31:113--126, 2001.
+\end{thebibliography}
+
+\end{document}

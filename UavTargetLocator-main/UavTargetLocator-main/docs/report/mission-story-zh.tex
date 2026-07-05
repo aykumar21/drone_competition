@@ -1,0 +1,926 @@
+% !TEX program = xelatex
+% 2026 總統盃無人機競賽 — 機載目標地理定位系統:比賽日圖解全紀錄
+% Build: latexmk -xelatex mission-story-zh.tex
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{fontspec}
+\usepackage{xeCJK}
+\setCJKmainfont{Noto Serif CJK TC}
+\setCJKsansfont{Noto Sans CJK TC}
+\setCJKmonofont{Noto Sans CJK TC}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,decorations.pathreplacing}
+\usepackage{float}
+\usepackage{booktabs}
+\usepackage{caption}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage[unicode,colorlinks=true,linkcolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+
+\newtheorem{prop}{命題}[section]
+\newtheorem{lem}[prop]{引理}
+\newtheorem{defn}[prop]{定義}
+\renewcommand\proofname{證明}
+
+\tikzset{
+  blk/.style={draw=black!70, rounded corners=2pt, align=center, minimum height=8mm, inner sep=2.2mm, fill=blue!8, font=\small},
+  dat/.style={draw=black!60, align=center, inner sep=1.8mm, fill=orange!15, rounded corners=1pt, font=\small},
+  st/.style={draw=black!70, rounded corners=6pt, align=center, inner sep=2.2mm, fill=green!12, font=\small},
+  bad/.style={draw=black!70, rounded corners=2pt, align=center, inner sep=2mm, fill=red!12, font=\small},
+  arr/.style={-{Stealth[length=2.6mm]}, thick},
+  darr/.style={{Stealth[length=2.6mm]}-{Stealth[length=2.6mm]}, thick},
+  lbl/.style={font=\footnotesize},
+}
+
+\title{\textbf{2026 總統盃無人機競賽\\機載目標地理定位系統:比賽日圖解全紀錄}\\
+\large 從設定、起飛、搜索、鎖定到返航 --- 附完整理論與數學證明}
+\author{uav-target-locator 專案}
+\date{2026 年 7 月}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+本文件以「比賽當天」的時間軸,圖解一架搭載 GoPro 相機、NVIDIA Jetson Orin 與
+ArduPilot 飛控的無人機,在\textbf{總統盃無人機競賽「無人機關鍵技術挑戰賽」}
+(NSTC 主辦,初賽 2026 年 7 月上旬於嘉義朴子・亞洲無人機 AI 創新應用研發中心)中,
+如何自動偵測停放車輛上的 $80\times80$ cm 紅色 X 指認圖、即時解算車輛 GPS 座標,
+並以 MAVLink 回報地面站 Mission Planner。依官方計分級距,
+\textbf{定位誤差 $\le 50$ m 即拿滿該目標的定位分}(命題 \ref{prop:rayleigh})。
+第一部以十六張場景圖敘述整趟任務;第二部給出幾何管線每一步的理論推導與證明:
+鏡頭反畸變的收斂性、影像射線的建構、射線與地面的相交、ENU$\to$WGS84 的誤差上界、
+誤差半徑模型的一階靈敏度推導,以及對官方計分函數的機率裕度分析。所有公式與程式碼
+\texttt{src/uav\_target\_locator/geolocate/locator.py} 逐行對應。
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+%=====================================================================
+\part{比賽日圖解故事}
+%=====================================================================
+
+\section{場景 0:整套系統一眼看懂}
+
+\begin{figure}[H]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[node distance=7mm and 9mm]
+  \node[blk, fill=yellow!20] (gopro) {GoPro\\(Linear FOV)};
+  \node[blk, right=of gopro] (cap) {HDMI$\to$USB\\capture card};
+  \node[blk, right=of cap, fill=blue!15, minimum width=42mm] (orin) {\textbf{Jetson Orin}\\uav-target-locator\\RT-DETR (TensorRT) + geolocate};
+  \node[blk, right=of orin] (fc) {ArduPilot\\Flight Controller};
+  \node[blk, right=of fc, fill=green!15] (gcs) {Mission Planner\\(GCS)};
+  \node[blk, below=13mm of fc, fill=yellow!20] (gimbal) {Tarot T-3D VI\\gimbal (PWM)};
+  \draw[arr] (gopro) -- node[lbl,above]{HDMI} (cap);
+  \draw[arr] (cap) -- node[lbl,above]{UVC} (orin);
+  \draw[darr] (orin) -- node[lbl,above]{MAVLink} node[lbl,below]{serial} (fc);
+  \draw[darr] (fc) -- node[lbl,above]{915 MHz} (gcs);
+  \draw[arr] (fc) -- node[lbl,right]{PWM (tilt)} (gimbal);
+\end{tikzpicture}}
+\caption{硬體鏈路。Orin 上的執行程式與飛控之間\textbf{只有一條共享的雙向 MAVLink 連線}:
+遙測(\texttt{GLOBAL\_POSITION\_INT})進、目標回報(\texttt{CAMERA\_TRACKING\_GEO\_STATUS})出、
+雲台指令也走同一條。雲台為開環控制:飛控把 MAVLink 指令轉成 PWM,沒有角度回授。}
+\end{figure}
+
+清晨的競賽場邊,這架四旋翼的任務只有一句話:\emph{找到停在場中某輛車上的紅色 X 標記,
+回報它的經緯度,誤差不得超過 50 公尺}。整個機上智慧都在 Jetson Orin 裡 ——
+偵測、確認、追蹤、定位、回報,一氣呵成,不依賴地面運算。
+
+\section{場景 1:T$-$60 分鐘 --- 地面設定}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=6mm and 10mm]
+  \node[dat] (chess) {棋盤格影像\\(GoPro 實拍)};
+  \node[blk, right=of chess] (calib) {calibrate/\\ \texttt{cv2.calibrateCamera}};
+  \node[dat, right=of calib] (json) {\texttt{gopro.json}\\$f_x,f_y,c_x,c_y,k_i,p_i,s_i$};
+  \node[dat, below=9mm of chess] (pt) {\texttt{best.pt}\\(RT-DETR 權重)};
+  \node[blk, right=of pt] (export) {在 Orin 上\\ \texttt{yolo export format=engine}\\ \texttt{half=True imgsz=1280}};
+  \node[dat, right=of export] (engine) {\texttt{best.engine}};
+  \node[dat, below=9mm of pt] (cfg) {\texttt{config.yaml}\\telemetry / gimbal / confirm};
+  \node[st, right=26mm of cfg, minimum width=52mm] (systemd) {\texttt{systemd}: uav-target-locator.service\\開機自動啟動 \texttt{app.build()}};
+  \draw[arr] (chess) -- (calib);
+  \draw[arr] (calib) -- (json);
+  \draw[arr] (pt) -- (export);
+  \draw[arr] (export) -- (engine);
+  \draw[arr] (json.east) -| ($(systemd.north)+(8mm,0)$);
+  \draw[arr] (engine.south) -- ($(systemd.north)+(20mm,0)$);
+  \draw[arr] (cfg) -- (systemd);
+\end{tikzpicture}
+\caption{起飛前一小時的三條準備線:(上)棋盤格標定產生相機內參數 JSON ——
+GoPro 桶狀畸變大,\textbf{內參數是必要品},純 \texttt{hfov\_deg} 針孔近似只是粗糙備援;
+(中)TensorRT 引擎\textbf{一定在要執行的那顆 Orin 上}匯出,絕不從開發機複製;
+(下)\texttt{config.yaml} 統一注入所有參數,由 systemd 開機自動拉起。}
+\end{figure}
+
+工程師沒有碰任何程式碼 —— 該做的三件事早已固化成流程:標定檔在手、引擎在機上現地編譯、
+設定檔檢查完畢。檢錄桌前,機體通過檢驗後\textbf{關機併同電池置於檢錄桌,不得再改裝}
+(規章檢錄規定);檢錄項目還包括「機載目標偵蒐測試」:與地面站連線後啟動辨識,
+即時回傳畫面並記錄影像傳輸延遲 —— 場景 6 的「只取最新幀」設計在這裡先接受第一次檢驗。
+
+\section{場景 2:比賽場地 --- 嘉義朴子亞創中心俯瞰}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[scale=0.88]
+  % north arrow
+  \draw[arr] (11.5,3.1) -- (11.5,3.9) node[lbl,above]{N};
+  % flight area (yellow zone)
+  \draw[orange!80!black, very thick, dashed, fill=yellow!12] (0,0) rectangle (11,3.6);
+  \node[lbl, orange!60!black] at (5.5,3.85) {飛行區域(黃區):約 1.7 km $\times$ 600 m,限高 200--400 呎};
+  % target zone (red, west)
+  \draw[red!70, thick, fill=red!15] (0.2,0.2) rectangle (3.8,3.4);
+  \node[lbl, red!70!black] at (2.0,3.05) {目標區(紅區,西側)};
+  % three cars
+  \foreach \x/\y in {1.0/1.1, 2.4/2.2, 3.1/0.8}{
+    \node[draw, fill=white, minimum width=5mm, minimum height=3mm, inner sep=0] at (\x,\y) {};
+    \node[red!70!black, font=\tiny\bfseries] at (\x,\y) {X};
+  }
+  \node[lbl, red!70!black] at (2.0,0.45) {初賽:3 輛目標車};
+  % runway (take-off zone), east
+  \draw[black!70, thick, fill=black!10] (9.6,0.4) rectangle (10.4,3.2);
+  \node[font=\tiny, rotate=90] at (10.0,1.8) {起降區 245 m $\times$ 65 m};
+  % center building
+  \node[draw, fill=blue!10, font=\tiny, align=center, inner sep=1.5mm] (ctr) at (12.6,1.0) {亞創中心\\GCS + 裁判螢幕};
+  \draw[arr, black!60] (ctr.west) -- (10.45,1.0);
+  % corner coords
+  \node[font=\tiny, black!60] at (1.7,-0.32) {(23.45174,\,120.27314)};
+  \node[font=\tiny, black!60] at (8.6,-0.32) {(23.44928,\,120.28824)};
+\end{tikzpicture}
+\caption{比賽場地(依規章場地配置圖與座標點示意,非等比例)。無人機自東側
+245 m $\times$ 65 m 起降區起飛,向西進入黃區搜索;目標車輛集中於西側紅區。
+\textbf{離開起降區後須全程自主飛行},手動介入則該趟任務不計分;
+邊界架有攝影機與空拍機供線審判定是否越界。}
+\end{figure}
+
+起降區四角的實際座標(如 $23.451915,120.286446$)賽前即已公告 ——
+把它們輸入 Mission Planner 的圍籬,再把 \texttt{config.yaml} 的作業高度帶對準規章限高,
+就是地面設定的最後一塊拼圖。
+
+\section{場景 3:T$-$10 分鐘 --- 準備時間與通電自檢}
+
+\begin{figure}[H]
+\centering
+\resizebox{0.95\linewidth}{!}{%
+\begin{tikzpicture}[node distance=7mm and 36mm]
+  \node[blk, fill=blue!15, minimum width=40mm] (orin) {Orin: pipeline 執行中\\\texttt{http://orin:8010}};
+  \node[blk, left=of orin, fill=green!15] (laptop) {工程師筆電\\\texttt{/stream} 即時影像\\\texttt{/detections} 原始框\\\texttt{/targets} 確認目標};
+  \node[blk, right=of orin] (fc) {ArduPilot};
+  \node[blk, below=13mm of fc, fill=yellow!20] (gimbal) {Tarot 雲台};
+  \draw[darr] (laptop) -- node[font=\scriptsize,above]{HTTP(僅監看)} (orin);
+  \draw[darr] (orin) -- node[lbl,above]{heartbeat} node[font=\scriptsize,below]{\texttt{GLOBAL\_POSITION\_INT}} (fc);
+  \draw[arr] (fc) -- node[font=\scriptsize,right]{\texttt{PITCHYAW}$(-90^\circ)$} (gimbal);
+  \node[lbl, below=3mm of orin] {期望狀態:\texttt{tracking\_status = IDLE}(尚無目標,\textbf{IDLE 不是故障})};
+\end{tikzpicture}}
+\caption{通電自檢。網頁介面只是板凳監看工具,真正的輸出通道是 MAVLink。
+啟動時系統對雲台下達掃描姿態指令(預設 $-90^\circ$ 天底,nadir);
+此後幾何計算所用的相機姿態\textbf{與送給雲台的指令來自同一個設定值}
+(單一真相來源,見第 \ref{sec:invariants} 節)。}
+\end{figure}
+
+裁判宣布準備時間開始,10 分鐘倒數 —— 期間\textbf{不得有離地或滑行的起飛動作}。
+架好地面站、確認 HDMI 已輸出到裁判電視、檢查遙測心跳與 IDLE 訊息,然後舉手示意就緒:
+提前完成,飛行展示時間就提前開始計時。
+
+\section{場景 4:T$+$0 --- 自主起飛與搜索}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[scale=0.95]
+  % ground
+  \draw[fill=green!12, draw=none] (-0.5,0) rectangle (11,-0.5);
+  \draw[thick] (-0.5,0) -- (11,0);
+  % drone
+  \node (drone) at (2.2,4.6) {\Large\(\boldsymbol{\times}\)};
+  \draw[thick] (1.7,4.6) -- (2.7,4.6);
+  \node[lbl, above=1mm of drone] {自主飛行 @ 90 m AGL(規章限高 200--400 呎 $\approx$ 61--122 m)};
+  % camera cone
+  \draw[blue!60, thick] (2.2,4.5) -- (1.1,0);
+  \draw[blue!60, thick] (2.2,4.5) -- (3.3,0);
+  \draw[blue!20, fill=blue!10, opacity=0.6] (2.2,4.5) -- (1.1,0) -- (3.3,0) -- cycle;
+  \node[lbl, blue!60!black] at (2.2,1.1) {nadir FOV};
+  % altitude bracket
+  \draw[decorate,decoration={brace,amplitude=4pt}] (0.2,0) -- (0.2,4.5) node[midway,left=4pt,lbl]{$h$};
+  % lawnmower path (top view inset)
+  \begin{scope}[shift={(6.2,1.3)}, scale=0.85]
+    \draw[black!50, rounded corners=1pt] (0,0) rectangle (4.6,3.2);
+    \draw[arr, blue!70] (0.3,0.4) -- (4.2,0.4) -- (4.2,1.2) -- (0.4,1.2) -- (0.4,2.0) -- (4.2,2.0) -- (4.2,2.8) -- (0.6,2.8);
+    \node[lbl] at (2.3,3.5) {搜索航線(俯視)};
+    % car with X
+    \node[draw, fill=red!15, minimum width=7mm, minimum height=4mm, inner sep=0] (car) at (3.4,1.6) {};
+    \node[red!70!black, font=\footnotesize\bfseries] at (3.4,1.6) {X};
+    \node[lbl, below=0.5mm of car] {目標車輛};
+  \end{scope}
+\end{tikzpicture}
+\caption{起飛後爬升到作業高度帶 $60\le h\le120$ m --- 恰為規章限高 200--400 呎的公尺化,
+超出範圍的估計會被標上 \texttt{altitude\_out\_of\_range} 品質旗標。相機朝天底,
+以割草機航線覆蓋紅區;斜視掃描(如 $-60^\circ$)也支援,
+但誤差半徑會隨幾何增益放大(命題 \ref{prop:gain})。10 分鐘飛行展示內可執行多趟任務,
+每趟以自主返回起降區收尾。}
+\end{figure}
+
+\section{場景 5:目標長這樣 --- 白車頂上的 80 公分紅 X}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[scale=1.0]
+  % side view
+  \begin{scope}
+    \draw[thick] (-0.4,0) -- (4.6,0);
+    \draw[black!70, fill=blue!4, rounded corners=2pt]
+      (0.2,0.35) -- (3.9,0.35) -- (3.9,0.9) -- (3.3,0.95) -- (2.9,1.45)
+      -- (1.3,1.45) -- (0.7,0.95) -- (0.2,0.9) -- cycle;
+    \fill[black!70] (1.0,0.35) circle (0.28);
+    \fill[black!70] (3.2,0.35) circle (0.28);
+    \fill[white] (1.0,0.35) circle (0.11);
+    \fill[white] (3.2,0.35) circle (0.11);
+    \draw[red!75!black, fill=red!70] (1.85,1.45) rectangle (2.45,1.58);
+    \node[lbl, red!70!black, above] at (2.15,1.62) {指認圖平放車頂};
+    \node[lbl] at (2.1,-0.45) {側視:公路局核可白色轎車};
+  \end{scope}
+  % top view
+  \begin{scope}[shift={(6.4,-0.5)}]
+    \draw[black!70, fill=blue!4, rounded corners=3pt] (0,0) rectangle (2.2,4.4);
+    \draw[black!50] (0.15,0.9) -- (2.05,0.9);
+    \draw[black!50] (0.15,3.4) -- (2.05,3.4);
+    \draw[red!75!black, fill=red!70] (0.5,1.55) rectangle (1.7,2.75);
+    \draw[white, line width=2.2pt] (0.68,1.73) -- (1.52,2.57);
+    \draw[white, line width=2.2pt] (0.68,2.57) -- (1.52,1.73);
+    \draw[decorate,decoration={brace,amplitude=3pt}] (1.82,1.55) -- (1.82,2.75)
+      node[midway,right=3pt,font=\tiny]{80 cm};
+    \node[lbl] at (1.1,-0.45) {俯視(nadir 相機所見)};
+  \end{scope}
+  % detector classes note
+  \node[dat, align=left, font=\scriptsize] at (11.2,1.6) {RT-DETR 兩個類別:\\[1pt]
+    \texttt{car} --- 整車外框\\
+    \texttt{marker} --- 紅 X 指認圖\\[2pt]
+    定位取 \texttt{car} 框底邊中點\\(車輪貼地,見場景 8)};
+\end{tikzpicture}
+\caption{官方目標(規章圖 9、10 示意):靜止的公路局核可車輛,車頂平放
+$80\times80$ cm 紅底白 X 指認圖。90 m 高度下指認圖在 $1280$ 寬影像中只佔十餘像素 ---
+這就是訓練與推論都堅持 \texttt{imgsz=1280} 的原因:小物件經不起再縮小。}
+\end{figure}
+
+初賽有三輛這樣的車散布在紅區;\textbf{正確辨識並定位其中一輛、再成功返航},
+就取得晉級排序資格 --- 排名「時間優先、精度次之」,所以下一個場景的管線
+把「快」當成第一設計目標。
+
+\section{場景 6:機上影像管線 --- 每一幀發生的事}
+
+\begin{figure}[H]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[node distance=8mm and 9mm]
+  \node[blk] (fs) {FrameSource\\只取最新幀};
+  \node[blk, right=of fs] (det) {Detector\\RT-DETR: car / marker};
+  \node[blk, right=of det] (conf) {confirm\\標記$\subset$車框?};
+  \node[blk, right=of conf] (trk) {Tracker\\連續 $N$ 幀鎖定};
+  \node[blk, below=11mm of trk] (loc) {locate\\bbox$\to$GPS};
+  \node[blk, left=16mm of loc] (sink) {MavlinkSink\\單一最佳目標};
+  \node[st, left=16mm of sink] (out) {MAVLink\\$\to$ Mission Planner};
+  \node[dat, below=8mm of loc, xshift=-17mm] (telem) {遙測\\lat/lon/$h$/$H$};
+  \node[dat, below=8mm of loc, xshift=17mm] (gim) {commanded gimbal\\$(\theta,\psi,\phi)$};
+  \draw[arr] (fs) -- (det);
+  \draw[arr] (det) -- (conf);
+  \draw[arr] (conf) -- (trk);
+  \draw[arr] (trk) -- (loc);
+  \draw[arr] (loc) -- (sink);
+  \draw[arr] (sink) -- (out);
+  \draw[arr] (telem.north) -- ([xshift=-5mm]loc.south);
+  \draw[arr] (gim.north) -- ([xshift=5mm]loc.south);
+  \node[lbl, below=2mm of gim] {ROI 鎖定中 $\Rightarrow$ 定位無效化,改發 IDLE};
+\end{tikzpicture}}
+\caption{每一幀的處理流向:上排自左向右(擷取$\to$偵測$\to$確認$\to$追蹤),
+確認的軌跡向下進入定位,再向左送出單一最佳目標。定位需要三種輸入:
+車輛外框、當下遙測、\emph{指令中的}雲台姿態(下方兩個資料匣向上餵入)。
+管線在背景執行緒跑迴圈,\textbf{永遠處理最新的一幀}(舊幀直接丟棄),
+因此端到端延遲有上界、不會累積(佇列長度恆 $\le 1$)。}
+\end{figure}
+
+\section{場景 7:地面站畫面 --- 即時指認與裁判評分}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[scale=0.95]
+  % screen
+  \draw[black!80, thick, fill=black!85, rounded corners=2pt] (0,0) rectangle (7.8,4.6);
+  % video area
+  \draw[black!30, fill=black!60] (0.15,0.15) rectangle (5.4,4.45);
+  \draw[black!45, line width=3pt] (0.7,0.15) -- (1.9,4.45);
+  % car bbox
+  \draw[cyan!70, thick] (2.5,1.7) rectangle (4.3,3.0);
+  \node[font=\tiny, cyan!70] at (3.4,3.18) {car 0.91};
+  \draw[white!85!black, fill=white] (2.65,1.85) rectangle (4.15,2.85);
+  % marker bbox
+  \draw[red!70, thick] (3.05,2.1) rectangle (3.75,2.65);
+  \node[font=\tiny, red!60] at (3.4,1.95) {marker 0.88};
+  \draw[red!70, line width=1.4pt] (3.17,2.2) -- (3.63,2.55);
+  \draw[red!70, line width=1.4pt] (3.17,2.55) -- (3.63,2.2);
+  % right telemetry panel
+  \node[align=left, font=\scriptsize, white] at (6.45,2.6)
+    {tracking: ACTIVE\\[1pt]
+     WGS84\\ 23.450726\\ 120.286136\\[1pt]
+     TWD97\\ 177063.69\\ 2594375.62\\[1pt]
+     $h_{\mathrm{acc}}$ = 7.0 m};
+  \node[lbl] at (3.9,-0.42) {地面站畫面經 HDMI 直送裁判電視;隊伍主持人即時向裁判指認目標};
+\end{tikzpicture}
+\caption{規章要求的即時回傳畫面(對照規章「指認示意圖」):辨識成功的目標
+須在畫面中框出類別與座標,由隊伍即時向裁判指認。座標可用 WGS84 經緯度或
+TWD97 XY 呈現;賽後 10 分鐘內繳交的紙本則一律用 TWD97。
+本系統的 \texttt{/targets} 網頁與 Mission Planner 地圖即為此畫面的來源。}
+\end{figure}
+
+\section{場景 8:從像素到射線 --- 幾何的第一步}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[scale=0.92]
+  % image plane
+  \draw[black!70, thick] (0,0) rectangle (5.2,3.6);
+  \node[lbl] at (2.6,3.9) {影像平面($1280\times720$)};
+  \fill (2.6,1.8) circle (1.2pt) node[lbl, below left]{$(c_x,c_y)$};
+  \fill[red!70!black] (4.1,1.1) circle (1.6pt) node[lbl, right]{$p_d$(畸變)};
+  \fill[blue!70!black] (3.7,1.3) circle (1.6pt) node[lbl, above left]{$p_u$};
+  \draw[arr, blue!70] (4.1,1.1) to[bend left=18] (3.7,1.3);
+  \node[lbl, blue!70!black] at (4.0,0.55) {迭代反畸變};
+  % bbox with bottom center
+  \draw[red!60, thick] (1.0,0.6) rectangle (2.4,1.5);
+  \fill[red!70!black] (1.7,0.6) circle (1.6pt);
+  \node[lbl, red!70!black, below] at (1.7,0.55) {bbox 底邊中點 $(u,v)$};
+  % arrow to axes
+  \draw[arr] (5.5,1.8) -- (6.6,1.8);
+  \node[lbl] at (6.05,2.15) {正規化};
+  % camera axes triad
+  \begin{scope}[shift={(8.6,1.5)}]
+    \draw[arr] (0,0) -- (1.5,0) node[lbl,right]{$\hat{r}$ (image right)};
+    \draw[arr] (0,0) -- (0,-1.3) node[lbl,below]{$\hat{d}$ (image down)};
+    \draw[arr] (0,0) -- (-0.85,0.75) node[lbl,above left]{$\hat{o}$ (optical axis)};
+    \fill (0,0) circle (1.2pt);
+    \node[lbl] at (1.1,1.5) {$\mathbf{r}\propto \hat{o}+x_n\hat{r}+y_n\hat{d}$};
+  \end{scope}
+\end{tikzpicture}
+\caption{取\textbf{車輛外框底邊中點}當接地點(車輪貼地,高度誤差最小),
+先以內參數反投影並用定點迭代消除 GoPro 畸變(命題 \ref{prop:banach}),
+得到正規化座標 $(x_n,y_n)$;再沿雲台姿態建構出的三軸,組合成機體座標系的視線射線。}
+\end{figure}
+
+\section{場景 9:射線與地面相交 --- 定位的核心一擊}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[scale=1.0]
+  \draw[thick] (-0.5,0) -- (10,0) node[lbl, right]{地面 $z=-h$};
+  \fill (2,3.4) circle (1.8pt) node[lbl, above]{無人機(原點)};
+  \draw[decorate,decoration={brace,amplitude=4pt}] (0.6,0) -- (0.6,3.4) node[midway,left=4pt,lbl]{$h$};
+  % good ray
+  \draw[arr, blue!70] (2,3.4) -- (6.4,0);
+  \node[lbl, blue!70!black] at (4.9,2.1) {$\mathbf{r}^{\mathrm{ENU}}$, $r_z<0$};
+  \fill[red!70!black] (6.4,0) circle (2pt) node[lbl, below right]{$P=t^*\mathbf{r}^{\mathrm{ENU}}$,\ \ $t^*=-h/r_z$};
+  % bad rays
+  \draw[arr, red!60, dashed] (2,3.4) -- (9.6,3.0);
+  \node[lbl, red!60!black] at (8.3,3.5) {$|r_z|<\varepsilon$: ray\_parallel\_to\_ground};
+  \draw[arr, red!60, dashed] (2,3.4) -- (8.4,4.6);
+  \node[lbl, red!60!black] at (6.6,4.75) {$r_z\ge 0$: ray\_points\_above\_horizon};
+  % east/north offset
+  \draw[arr, black!60] (2,0) -- (6.4,0);
+  \node[lbl] at (3.0,-0.42) {$(E,N)=t^*(r_x,r_y)$};
+\end{tikzpicture}
+\caption{把射線轉到 ENU 座標後與平地假設相交:唯一交點存在的充要條件是
+$r_z<0$(命題 \ref{prop:intersect});水平或朝上的射線被旗標拒絕,
+估計直接判無效 --- \textbf{寧可沒有答案,不要錯的答案}。}
+\end{figure}
+
+T$+$2 分 14 秒,RT-DETR 在第 3,187 幀框住一輛白色轎車,車頂有紅色交叉;
+containment 檢查通過,追蹤器開始累計。三幀之後 --- 鎖定。
+幾何管線給出:目標在機體前方偏右 37 m,ENU 偏移 $(E,N)=(+21.4,+30.2)$ m。
+
+\section{場景 10:四段座標接力}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=6mm and 14mm]
+  \node[blk, fill=orange!15] (cam) {Camera\\$(x_n,y_n)$};
+  \node[blk, right=of cam] (body) {Body\\$x$=右, $y$=前, $z$=上};
+  \node[blk, right=of body] (enu) {ENU\\$E,N,U$};
+  \node[blk, right=of enu, fill=green!15] (gps) {WGS84\\$(\varphi,\lambda)$};
+  \draw[arr] (cam) -- node[lbl, above=3.5mm, align=center]{反畸變 +\\雲台三軸 $(\theta,\psi,\phi)$} (body);
+  \draw[arr] (body) -- node[lbl, above=3.5mm, align=center]{航向旋轉\\$R(H)$} (enu);
+  \draw[arr] (enu) -- node[lbl, above=3.5mm, align=center]{等距圓柱\\近似} (gps);
+\end{tikzpicture}
+\caption{像素 $\to$ 機體 $\to$ ENU $\to$ 經緯度的完整接力。
+每一段都是封閉形式;第二部逐段給出公式與正確性論證
+(命題 \ref{prop:nadir}、式 \eqref{eq:body2enu}、命題 \ref{prop:equirect})。}
+\end{figure}
+
+\section{場景 11:確認與追蹤 --- 不被一幀騙走}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[scale=0.95]
+  % containment
+  \begin{scope}
+    \draw[blue!70, thick] (0,0) rectangle (3.4,2.2);
+    \node[lbl, blue!70!black] at (1.7,2.45) {car bbox $V$};
+    \draw[red!70, thick, fill=red!10] (1.1,0.7) rectangle (2.3,1.5);
+    \node[lbl, red!70!black] at (1.7,1.1) {marker $M$};
+    \node[lbl] at (1.7,-0.4) {$C=\dfrac{|M\cap V|}{|M|}\ \ge\ \tau=0.8$};
+  \end{scope}
+  % tracker timeline
+  \begin{scope}[shift={(5.4,0.4)}]
+    \foreach \i in {0,1,2,4,5,6}{
+      \node[draw, minimum size=5.5mm, font=\footnotesize, fill=green!20]
+            at (\i*0.75,1.3) {$\checkmark$};
+    }
+    \foreach \i in {3,7}{
+      \node[draw, minimum size=5.5mm, font=\footnotesize, fill=red!15]
+            at (\i*0.75,1.3) {$\times$};
+    }
+    \draw[decorate,decoration={brace,amplitude=4pt}] (-0.3,1.75) -- (1.8,1.75)
+      node[midway, above=4pt, lbl]{連續 $N{=}3$ $\Rightarrow$ CONFIRMED};
+    \node[lbl, align=left] at (2.6,0.35) {其後可容忍 $\le$ \texttt{max\_misses}$=5$ 的短暫失蹤\\(sticky),ID 維持不變};
+  \end{scope}
+\end{tikzpicture}
+\caption{兩道防偽閘門:空間上,標記框必須有 $\ge 80\%$ 面積落在車框內;
+時間上,同一軌跡要連續 $N$ 幀確認才升級為目標(誤報壓制的機率界見命題 \ref{prop:falsetrack}),
+且確認後短暫遮蔽不會讓 ID 跳動。}
+\end{figure}
+
+\section{場景 12:回報 Mission Planner --- 以及唯一的例外}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=6mm and 12mm]
+  \node[blk, minimum width=58mm, align=left] (msg) {\texttt{CAMERA\_TRACKING\_GEO\_STATUS}\\
+    \footnotesize lat, lon:\ degE7\quad alt:\ m(未知則 NaN)\\
+    \footnotesize h\_acc = 誤差半徑 $e$ [m]\quad \textbf{hdg:\ 弧度}(易踩雷!)\\
+    \footnotesize tracking\_status = ACTIVE};
+  \node[st, right=of msg] (mp) {Mission Planner\\地圖標點 + 誤差圈};
+  \node[bad, below=8mm of msg, minimum width=58mm] (idle) {無確認目標或雲台 ROI 鎖定中:\\
+    以固定頻率發 \texttt{IDLE}(\textbf{沉默不是選項})};
+  \draw[arr] (msg) -- node[lbl, above]{$\le$ 2 Hz} (mp);
+  \draw[arr] (idle.east) -| (mp.south);
+\end{tikzpicture}
+\caption{永遠只回報\textbf{單一最佳目標}(信心最高的確認軌跡),限速傳送。
+操作手若下令雲台鎖看目標(ROI),實際相機角度即不可知(開環、無回授),
+系統便把估計值無效化、改發 IDLE --- 這就是有效性閘控。}
+\end{figure}
+
+\section{場景 13:誤差預算 --- 為什麼敢說 $\le 50$ m}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[scale=0.98]
+  % error circle
+  \begin{scope}
+    \draw[thick] (-0.3,0) -- (4.3,0);
+    \fill[red!70!black] (2,0) circle (2pt);
+    \draw[blue!60, thick, dashed] (2,0) circle (1.15);
+    \draw[arr, blue!70] (2,0) -- (3.15,0) node[lbl, midway, above]{$e$};
+    \node[lbl] at (2,-1.55) {回報點與真值的 $1\sigma$ 誤差圈};
+    \node[lbl, blue!70!black] at (2,1.5) {$h{=}90$ m nadir:\ $e\approx 7.0$ m};
+  \end{scope}
+  % gain curve
+  \begin{scope}[shift={(6.3,-1.2)}]
+    \draw[arr] (0,0) -- (4.6,0) node[lbl, below]{$\alpha$(偏離天底)};
+    \draw[arr] (0,0) -- (0,3.0) node[lbl, left]{$g$};
+    \draw[blue!70, thick] plot[smooth] coordinates {(0,0.5) (0.9,0.535) (1.8,0.665) (2.7,1.0) (3.6,1.51) (4.2,2.1)};
+    \node[lbl, blue!70!black] at (2.4,2.35) {$g(\alpha)=\dfrac{1}{\cos^2\alpha}$};
+    \foreach \x/\l in {0/$0^\circ$, 1.8/$30^\circ$, 3.6/$45^\circ$}{
+      \draw (\x,0.06) -- (\x,-0.06) node[lbl, below]{\l};
+    }
+  \end{scope}
+\end{tikzpicture}
+\caption{每次估計都附帶自我申報的誤差半徑 $e$(RSS 合成六項一階誤差,§\ref{sec:error})。
+傾角靈敏度增益 $g=1/\cos^2\alpha$(命題 \ref{prop:gain})說明為何斜視掃描的誤差變大:
+$h{=}90$ m 時,天底 $e\approx7.0$ m、$-60^\circ$ 斜視 $e\approx9.2$ m ---
+穩落在官方計分 $\varepsilon$ 級距的最高檔($\le50$ m $\Rightarrow$ 每目標定位滿分 10 分,
+命題 \ref{prop:rayleigh})。畫面邊緣目標另乘 1.5 保守係數。}
+\end{figure}
+
+\section{場景 14:T$+$8 分 --- 返航與降落}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[scale=0.95]
+  % ground + runway
+  \draw[fill=green!12, draw=none] (-0.4,-0.12) rectangle (11.6,-0.5);
+  \draw[thick] (-0.4,-0.12) -- (11.6,-0.12);
+  \draw[black!60, fill=black!14] (7.4,-0.12) rectangle (11.0,0.0);
+  \node[lbl] at (9.2,-0.75) {起降區(245 m 跑道)};
+  % geofence boundary
+  \draw[red!60, dashed, thick] (0.5,-0.12) -- (0.5,4.6);
+  \node[lbl, red!60!black, above] at (0.5,4.6) {飛行區邊界};
+  % boundary camera icon
+  \draw[black!70, fill=black!30] (0.7,3.0) rectangle (1.1,3.28);
+  \draw[black!70, fill=black!30] (1.1,3.06) -- (1.32,3.2) -- (1.32,2.94) -- cycle;
+  \node[font=\tiny, black!60, right] at (1.4,3.1) {邊界攝影機 + 空拍機(線審判定越界)};
+  % descent path
+  \draw[arr, blue!70, thick] (3.7,4.05) .. controls (6.3,3.8) and (7.7,2.5) .. (9.1,0.4);
+  % drone at start
+  \node at (3.7,4.23) {\Large\(\boldsymbol{\times}\)};
+  \draw[thick] (3.2,4.23) -- (4.2,4.23);
+  \node[lbl, above=1mm] at (3.7,4.37) {任務完成,自主 RTL};
+  \node[lbl, blue!70!black, align=center] at (8.9,2.2) {返回起降區上空\\即算成功返航(線審目視)};
+  % aftermath note
+  \node[st, font=\scriptsize, align=center] at (4.4,1.0) {展示時間結束後 10 分鐘撤場:\\繳交紙本畫面截圖 + TWD97 座標};
+\end{tikzpicture}
+\caption{全程自主返航 --- 依規章,空中回到起降區上空即由線審目視判定成功,
+不必落地才算;落地後隊伍在撤場時間內繳交辨識畫面截圖與 TWD97 座標紙本,
+證明「辨識成功 + 定位成功」。此時 Mission Planner 的地圖釘與 $h_{\mathrm{acc}}$
+誤差圈就是紙本的直接來源。}
+\end{figure}
+
+\section{場景 15:任務時間軸 --- 從檢錄到繳卷}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+  \draw[thick, -{Stealth[length=3mm]}] (0,0) -- (13.4,0);
+  \foreach \x/\t/\l in {
+    0.4/檢錄/{機體+偵蒐測試},
+    2.3/T$-$10/{準備 10 分\\(裁判計時)},
+    4.3/T$+$0/{自主起飛\\90 m},
+    6.1/T$+$2/{偵測到\\car+X},
+    7.9/T$+$3/{3 幀確認\\ACTIVE 回報},
+    9.9/T$+$8/{返航跑道\\上空},
+    12.3/T$+$20/{撤場:繳\\TWD97 紙本}}{
+    \draw (\x,0.09) -- (\x,-0.09);
+    \node[lbl, above=1mm] at (\x,0.1) {\t};
+    \node[lbl, align=center, below=1mm] at (\x,-0.1) {\l};
+  }
+  \node[st] at (6.6,1.35) {初賽排名:時間優先、精度次之 --- 定位誤差 $\le 50$ m = 定位滿分};
+\end{tikzpicture}
+\caption{比賽日全時間軸(規章賽時規劃:檢錄 20--30 分、準備 10 分、飛行展示 10 分、
+撤場 10 分)。無人機落地時,Mission Planner 地圖上早已釘著那輛車:
+北緯 $23.45^\circ$ 附近的一個紅點與 7 公尺的小誤差圈。}
+\end{figure}
+
+故事說完了。剩下的問題只有一個:\textbf{憑什麼相信這些數字?}
+第二部把每一步變成可以驗證的數學。
+
+\newpage
+%=====================================================================
+\part{理論與數學證明}
+%=====================================================================
+
+\section{記號與問題設定}
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}llll@{}}
+\toprule
+符號 & 意義 & 來源 & 程式對應 \\
+\midrule
+$(u,v)$ & 車框底邊中點像素 & 偵測器 & \texttt{bbox.bottom\_center()} \\
+$f_x,f_y,c_x,c_y$ & 相機內參數 & 標定 & \texttt{CameraIntrinsics} \\
+$k_{1..6},p_{1,2},s_{1..4}$ & 畸變係數(rational + thin-prism) & 標定 & \texttt{distortion\_coeffs} \\
+$(x_n,y_n)$ & 反畸變後正規化座標 & §\ref{sec:undistort} & \texttt{undistort\_pixel\_...} \\
+$\theta,\psi,\phi$ & 雲台 pitch/yaw/roll(指令值) & 設定 & \texttt{GimbalOrientation} \\
+$H$ & 機體航向(自北順時針) & 遙測 & \texttt{heading\_deg} \\
+$h$ & 對地高度 AGL [m] & 遙測 & \texttt{agl\_altitude\_m} \\
+$\mathbf{r},\mathbf{r}^{\mathrm{ENU}}$ & 視線單位射線(機體/ENU) & §\ref{sec:ray} & \texttt{camera\_ray\_to\_body} \\
+$(E,N)$ & 目標相對機體的東/北偏移 [m] & §\ref{sec:intersect} & \texttt{east\_m,north\_m} \\
+$(\varphi,\lambda)$ & 緯度、經度 [deg] & §\ref{sec:gps} & \texttt{add\_enu\_to\_gps} \\
+$R$ & 地球半徑 $6\,378\,137$ m & 常數 & \texttt{EARTH\_RADIUS\_M} \\
+$e$ & 自估誤差半徑 [m] & §\ref{sec:error} & \texttt{error\_radius\_m} \\
+\bottomrule
+\end{tabular}
+\caption{記號總表。機體座標系:$x$ 向右、$y$ 向前、$z$ 向上。
+雲台慣例:$\theta=-90^\circ$ 為天底;$\psi$ 相對機鼻、向右為正。}
+\end{table}
+
+\textbf{問題。}給定單幀偵測框、該瞬間遙測 $(\varphi_0,\lambda_0,h,H)$、內參數與指令雲台姿態,
+求目標經緯度 $(\varphi_t,\lambda_t)$ 及誤差半徑 $e$,或宣告估計無效。
+
+\textbf{平地假設。}目標所在地面與無人機起飛面同高(競賽場地為平坦場域),
+即目標位於機體原點下方 $z=-h$ 的水平面上。
+
+\section{相機模型與反畸變的收斂性}\label{sec:undistort}
+
+前向(投影)模型:令 $x,y$ 為理想針孔正規化座標,$r^2=x^2+y^2$,
+OpenCV rational + thin-prism 畸變將其映為
+\begin{equation}\label{eq:forward}
+\begin{aligned}
+x_d &= x\,D(r^2) + \underbrace{2p_1xy + p_2(r^2{+}2x^2) + s_1r^2 + s_2r^4}_{\Delta_x(x,y)},\\
+y_d &= y\,D(r^2) + \underbrace{p_1(r^2{+}2y^2) + 2p_2xy + s_3r^2 + s_4r^4}_{\Delta_y(x,y)},
+\end{aligned}
+\qquad
+D(r^2)=\frac{1+k_1r^2+k_2r^4+k_3r^6}{1+k_4r^2+k_5r^4+k_6r^6}.
+\end{equation}
+量測到的是 $x_d=(u-c_x)/f_x$、$y_d=(v-c_y)/f_y$;定位需要逆映射。程式以定點迭代求解:
+\begin{equation}\label{eq:iter}
+(x^{(k+1)},y^{(k+1)}) \;=\; T(x^{(k)},y^{(k)})
+\;:=\;\Bigl(\frac{x_d-\Delta_x(x^{(k)},y^{(k)})}{D(r_k^2)},\;
+\frac{y_d-\Delta_y(x^{(k)},y^{(k)})}{D(r_k^2)}\Bigr),
+\end{equation}
+自 $(x^{(0)},y^{(0)})=(x_d,y_d)$ 起跑 5 次。
+
+\begin{prop}[反畸變迭代的收斂性]\label{prop:banach}
+設閉球 $B\subset\mathbb{R}^2$ 包含 $(x_d,y_d)$ 且映射 $T$ 在 $B$ 上自映(
+$T(B)\subseteq B$),並設畸變為中等強度,使 $T$ 的 Jacobian 滿足
+$L:=\sup_{z\in B}\lVert J_T(z)\rVert_2<1$。則:
+(i) $T$ 在 $B$ 內有唯一定點 $z^*=(x^*,y^*)$;
+(ii) $z^*$ 恰為前向模型 \eqref{eq:forward} 的精確逆解;
+(iii) 迭代線性收斂,$\lVert z^{(k)}-z^*\rVert\le L^k\lVert z^{(0)}-z^*\rVert$,
+故 5 次迭代的殘差為 $O(L^5)$。
+\end{prop}
+
+\begin{proof}
+(i) $T$ 為閉球上的壓縮映射,由 Banach 定點定理得唯一定點。
+(ii) 定點滿足 $x^*D(r^{*2}) = x_d-\Delta_x(x^*,y^*)$,即
+$x_d = x^*D(r^{*2})+\Delta_x(x^*,y^*)$,與 \eqref{eq:forward} 完全一致($y$ 同理);
+故 $z^*$ 把量測畸變點映回理想針孔點。
+(iii) 為壓縮映射迭代的標準誤差界:
+$\lVert z^{(k)}-z^*\rVert=\lVert T(z^{(k-1)})-T(z^*)\rVert\le L\lVert z^{(k-1)}-z^*\rVert$,
+歸納即得。
+\end{proof}
+
+\noindent\emph{附註。}對經標定的 GoPro Linear 模式,$|k_i|,|p_i|,|s_i|$ 皆小、
+畫面內 $r^2\lesssim1$,實測 $L\ll1$,5 次迭代的殘差遠低於一個像素;
+這正是「標定必要、針孔備援僅粗略」的數學理由。
+
+\section{影像射線的建構}\label{sec:ray}
+
+以雲台角 $(\theta,\psi,\phi)$ 在機體座標系($x$右, $y$前, $z$上)建構光軸與影像軸:
+\begin{equation}\label{eq:axes}
+\hat{o}=\begin{pmatrix}\sin\psi\cos\theta\\ \cos\psi\cos\theta\\ \sin\theta\end{pmatrix},\qquad
+\hat{r}=\begin{pmatrix}\cos\psi\\ -\sin\psi\\ 0\end{pmatrix},\qquad
+\hat{d}=\hat{o}\times\hat{r},
+\end{equation}
+若 $\phi\ne0$ 再將 $(\hat{r},\hat{d})$ 於像平面內旋轉:
+$\hat{r}'=\cos\phi\,\hat{r}+\sin\phi\,\hat{d}$,\ $\hat{d}'=-\sin\phi\,\hat{r}+\cos\phi\,\hat{d}$。
+視線射線為
+\begin{equation}\label{eq:ray}
+\mathbf{r}=\operatorname{normalize}\bigl(\hat{o}+x_n\hat{r}'+y_n\hat{d}'\bigr).
+\end{equation}
+
+\begin{lem}[三軸正交規範]\label{lem:frame}
+對任意 $\theta,\psi$,集合 $\{\hat{r},\hat{d},\hat{o}\}$ 為右手正交規範基底;
+平面內 roll 旋轉保持此性質。
+\end{lem}
+
+\begin{proof}
+$\lVert\hat{o}\rVert^2=\cos^2\theta(\sin^2\psi+\cos^2\psi)+\sin^2\theta=1$,
+$\lVert\hat{r}\rVert=1$,且
+$\hat{o}\cdot\hat{r}=\sin\psi\cos\theta\cos\psi-\cos\psi\cos\theta\sin\psi=0$。
+故 $\hat{d}=\hat{o}\times\hat{r}$ 與兩者正交且
+$\lVert\hat{d}\rVert=\lVert\hat{o}\rVert\lVert\hat{r}\rVert\sin90^\circ=1$;
+$(\hat{r},\hat{d},\hat{o})$ 依叉積定義構成右手系。roll 旋轉是該平面上的正交變換,
+不改變規範性與正交性。
+\end{proof}
+
+\begin{prop}[天底姿態的方向正確性]\label{prop:nadir}
+取 $\theta=-90^\circ$, $\psi=\phi=0$。則影像上方($y_n<0$)對應機體\emph{前方},
+影像右方($x_n>0$)對應機體\emph{右方}。
+\end{prop}
+
+\begin{proof}
+代入 \eqref{eq:axes}:$\hat{o}=(0,0,-1)$,$\hat{r}=(1,0,0)$,
+$\hat{d}=(0,0,-1)\times(1,0,0)=(0,-1,0)$。
+由 \eqref{eq:ray},$\mathbf{r}\propto(x_n,\,-y_n,\,-1)$:
+$y_n<0$ 給出 $+y$(前)分量,$x_n>0$ 給出 $+x$(右)分量。
+\end{proof}
+
+此命題即單元測試 \texttt{test\_image\_top\_maps\_to\_drone\_front} 的數學內容:
+幾何管線的座標約定經過代數驗證,而非僅憑慣例。
+
+\section{機體 $\to$ ENU 與地面相交}\label{sec:intersect}
+
+航向 $H$(自北順時針)下,機體水平分量旋轉至東北座標:
+\begin{equation}\label{eq:body2enu}
+\begin{pmatrix}E\\N\end{pmatrix}
+=\begin{pmatrix}\cos H & \sin H\\ -\sin H & \cos H\end{pmatrix}
+\begin{pmatrix}r_x\\ r_y\end{pmatrix},\qquad r^{\mathrm{ENU}}_z=r_z .
+\end{equation}
+(驗算:$H=0$ 時機鼻朝北,機體右即東;$H=90^\circ$ 時機鼻朝東,「前」變成東。)
+
+\begin{prop}[地面交點的存在唯一性與條件數]\label{prop:intersect}
+設 $h>0$,地面為 $z=-h$,射線 $P(t)=t\,\mathbf{r}^{\mathrm{ENU}}$($t\ge0$)。
+(i) 交點存在且唯一 $\iff r_z<0$,此時 $t^*=-h/r_z$,
+落點水平偏移 $(E,N)=t^*(r_x,r_y)$;
+(ii) 若 $r_z\ge0$ 則無交點;
+(iii) 交點對 $r_z$ 的靈敏度為 $\bigl|\partial t^*/\partial r_z\bigr| = h/r_z^{2}$,
+當 $r_z\to0^-$ 發散,故近水平射線在數值上病態。
+\end{prop}
+
+\begin{proof}
+(i)(ii) 令 $t\,r_z=-h$。若 $r_z<0$ 得唯一非負解 $t^*=-h/r_z>0$;
+若 $r_z=0$ 方程無解;若 $r_z>0$ 解為負,不在射線上。
+(iii) 直接對 $t^*=-h/r_z$ 微分。
+\end{proof}
+
+程式因此設兩道防線:$|r_z|<\varepsilon$($10^{-6}$)標
+\texttt{ray\_parallel\_to\_ground}、$r_z\ge0$ 標 \texttt{ray\_points\_above\_horizon},
+兩者皆直接令估計無效 —— 對應 (ii)(iii) 的病態情形。
+
+\section{ENU $\to$ WGS84 及其誤差上界}\label{sec:gps}
+
+採等距圓柱(局部切平面)近似:
+\begin{equation}\label{eq:enu2gps}
+\varphi_t=\varphi_0+\frac{180}{\pi}\,\frac{N}{R},\qquad
+\lambda_t=\lambda_0+\frac{180}{\pi}\,\frac{E}{R\cos\varphi_0}.
+\end{equation}
+
+\begin{prop}[近似誤差上界]\label{prop:equirect}
+設水平偏移 $d=\sqrt{E^2+N^2}\le 200$ m、緯度 $|\varphi_0|\le 30^\circ$。
+以 \eqref{eq:enu2gps} 相對於球面大圓解的位置誤差 $\varepsilon_1$ 與
+以單一半徑 $R$ 近似 WGS84 橢球的誤差 $\varepsilon_2$ 滿足
+\[
+\varepsilon_1 \;\le\; \frac{d^2}{2R}\,\tan|\varphi_0| \;\approx\; 2\ \mathrm{mm},
+\qquad
+\varepsilon_2 \;\le\; 0.5\%\times d \;=\; 1\ \mathrm{m},
+\]
+兩者合計遠小於 50 m 評分門檻。
+\end{prop}
+
+\begin{proof}
+沿子午線移動 $N$ 時 $\Delta\varphi=N/R$ 在球面上為精確;誤差來自經度項使用出發點緯度:
+目標緯度與出發點差 $\Delta\varphi\le d/R$,而
+$\frac{1}{\cos\varphi}$ 的一階變化率為 $\tan\varphi\sec\varphi$,故經度換算的相對誤差
+$\le \tan|\varphi_0|\,\Delta\varphi \le \tan|\varphi_0|\,d/R$,
+對應水平誤差 $\le d\cdot\tan|\varphi_0|\,d/R = d^2\tan|\varphi_0|/R$;
+取一半作對稱化即 $d^2\tan|\varphi_0|/(2R)$,代入 $d=200$、$R=6.378\times10^6$、
+$\tan30^\circ\approx0.577$ 得 $\approx 1.8$ mm。
+橢球方面,緯度 $\le30^\circ$ 處子午圈曲率半徑 $M\in[6\,335,6\,354]$ km、
+卯酉圈 $N_r\in[6\,378,6\,384]$ km,以 $R=6\,378$ km 統一近似的尺度誤差
+$\max\{|R-M|/M,\ |R-N_r|/N_r\}\le0.7\%$;保守取 $0.5\%\sim0.7\%$ 乘以 $d=200$ m
+得 $\le1.4$ m 級。均可忽略。
+\end{proof}
+
+\section{誤差半徑模型}\label{sec:error}
+
+估計附帶的 $1\sigma$ 誤差半徑由六項一階誤差以 RSS 合成
+(各誤差源近似獨立、零均值時,變異數相加):
+\begin{equation}\label{eq:rss}
+e=\sqrt{e_0^2+e_{\mathrm{lvl}}^2+e_{\mathrm{hdg}}^2+e_{\theta}^2+e_{\psi}^2+e_{h}^2}\,,
+\qquad\text{畫面邊緣時再乘 }1.5,
+\end{equation}
+其中(以 $g:=1/\max(r_z^2,\varepsilon)$ 為幾何增益,$D=\sqrt{E^2+N^2}$ 為水平距):
+\[
+e_{\mathrm{lvl}}=h\tan\delta_{\mathrm{lvl}}\cdot g,\quad
+e_{\mathrm{hdg}}=D\tan\delta_{\mathrm{hdg}},\quad
+e_{\theta}=h\tan\delta_{\theta}\cdot g,\quad
+e_{\psi}=D\tan\delta_{\psi},\quad
+e_{h}=\rho\,h,
+\]
+預設 $\delta_{\mathrm{lvl}}=\delta_{\mathrm{hdg}}=3^\circ$、
+$\delta_{\theta}=\delta_{\psi}=2^\circ$、$\rho=3\%$、$e_0=3$ m。
+
+\begin{prop}[傾角靈敏度與幾何增益]\label{prop:gain}
+設中心射線偏離鉛垂線角度 $\alpha$(則 $r_z=-\cos\alpha$),平地上落點距離
+$D(\alpha)=h\tan\alpha$。對傾角擾動的一階靈敏度為
+\[
+\frac{\partial D}{\partial\alpha}=\frac{h}{\cos^2\alpha}=h\cdot\frac{1}{r_z^2},
+\]
+故傾角類誤差(機身水平誤差、雲台俯仰誤差)的一階地面誤差為
+$h\tan\delta\cdot 1/r_z^{2}$ --- 即式中增益 $g$ 的由來;
+天底($\alpha=0$)時 $g=1$,$\alpha=45^\circ$ 時 $g=2$。
+方位類誤差(航向、雲台偏航)則將水平偏移向量旋轉小角 $\delta$,
+弧長給出一階誤差 $D\tan\delta$。
+\end{prop}
+
+\begin{proof}
+$D(\alpha)=h\tan\alpha$ 直接微分:$D'(\alpha)=h\sec^2\alpha=h/\cos^2\alpha$;
+又中心射線 $r_z=-\cos\alpha$,故 $1/\cos^2\alpha=1/r_z^2$。
+旋轉部分:偏移向量 $\mathbf{p}$($\lVert\mathbf{p}\rVert=D$)繞鉛垂軸轉 $\delta$,
+$\lVert R_\delta\mathbf{p}-\mathbf{p}\rVert=2D\sin(\delta/2)\le D\tan\delta$
+(小角時)。高度項:$\partial D/\partial h=\tan\alpha\le1$($\alpha\le45^\circ$),
+故 $\Delta h=\rho h$ 造成的地面誤差 $\le\rho h$,程式取 $e_h=\rho h$ 為保守上界。
+\end{proof}
+
+\noindent\emph{數值例。}$h=90$ m:
+天底 $\alpha=0$、$D\approx0$:
+$e=\sqrt{3^2+4.72^2+0+3.14^2+0+2.7^2}\approx7.0$ m。
+斜視 $\theta=-60^\circ$($\alpha=30^\circ$, $g=4/3$, $D=51.96$ m):
+$e=\sqrt{3^2+6.29^2+2.72^2+4.19^2+1.81^2+2.7^2}\approx9.2$ m。
+兩者對 50 m 門檻的裕度分別約 $7\times$ 與 $5\times$。
+
+\section{官方計分函數與勝負裕度}\label{sec:score}
+
+規章(決賽)給第 $i$ 個目標的分數是辨識分 $\gamma_i$ 加定位分 $\tfrac{\gamma_i}{5}\varepsilon_i$:
+\begin{equation}\label{eq:idtotal}
+\mathrm{ID}_{\mathrm{total}}=\sum_{i=1}^{N}\Bigl(\gamma_i+\frac{\gamma_i}{5}\,\varepsilon_i\Bigr),
+\qquad N=10,\qquad
+\gamma_i=\begin{cases}5,&\text{辨識成功}\\[2pt]0,&\text{辨識失敗}\end{cases}
+\end{equation}
+\begin{equation}\label{eq:tiers}
+\varepsilon_i=\varepsilon(d_i)=
+\begin{cases}
+10,& d_i\le 50\ \mathrm{m}\\
+8,& d_i\le 100\ \mathrm{m}\\
+6,& d_i\le 150\ \mathrm{m}\\
+4,& d_i\le 200\ \mathrm{m}\\
+2,& d_i\le 250\ \mathrm{m}\\
+0,& \text{其他}
+\end{cases}
+\end{equation}
+其中 $d_i$ 為回報點與真值的距離;單一目標滿分 $5+10=15$,一般組總分上限 150。
+初賽更簡單:辨識並定位\textbf{一個}目標且成功返航即取得排序資格,
+排名採「時間優先、精度次之」。
+
+\begin{prop}[50 m 級距的達成機率]\label{prop:rayleigh}
+設東、北向定位誤差獨立且 $E,N\sim\mathcal{N}(0,\sigma^2)$,
+則誤差距離 $d=\sqrt{E^2+N^2}$ 服從 Rayleigh 分布,且
+\[
+P(d>r)=\exp\!\Bigl(-\frac{r^2}{2\sigma^2}\Bigr).
+\]
+取第 \ref{sec:error} 節的天底自估 $\sigma=7.0$ m,得
+$P(d>50)=e^{-25.5}\approx 8\times10^{-12}$;即便保守放大到 $\sigma=15$ m,
+仍有 $P(d>50)=e^{-5.56}\approx 0.4\%$。換言之,只要系統宣告估計有效,
+$\varepsilon=10$ 的最高級距在機率上幾乎必然,每個辨識成功的目標期望拿好拿滿 15 分。
+\end{prop}
+
+\begin{proof}
+聯合密度 $f(E,N)=\frac{1}{2\pi\sigma^2}\exp\bigl(-\frac{E^2+N^2}{2\sigma^2}\bigr)$。
+換極座標 $E=d\cos\beta$、$N=d\sin\beta$(Jacobian 為 $d$):
+\[
+P(d>r)=\int_0^{2\pi}\!\!\int_r^{\infty}\frac{1}{2\pi\sigma^2}\,
+e^{-d^2/2\sigma^2}\,d\;\mathrm{d}d\,\mathrm{d}\beta
+=\int_r^{\infty}\frac{d}{\sigma^2}\,e^{-d^2/2\sigma^2}\,\mathrm{d}d
+=e^{-r^2/2\sigma^2}.
+\]
+代入 $r=50$、$\sigma\in\{7,15\}$ 即得數值。假設(獨立、零均值、高斯、以自估 $e$ 為
+$\sigma$)在文中言明;若實測殘差呈重尾,結論以 $\sigma=15$ 的保守版為準。
+\end{proof}
+
+「時間優先」的初賽規則也把第 \ref{sec:tracking} 節的延遲設計變成直接的競賽優勢:
+排名先比完成時間、再比精度,而本系統從第一眼看到目標到 ACTIVE 回報只需
+$N=3$ 幀加一個傳輸週期 --- 佇列長度 $\le1$ 保證了這個數字不因負載而膨脹。
+
+\section{確認與追蹤的機率保證}\label{sec:tracking}
+
+\begin{defn}[包含度確認]
+偵測得標記框 $M$ 與車框 $V$,包含度 $C=|M\cap V|/|M|$。
+當 $C\ge\tau$(預設 $0.8$)且雙方信心值達門檻,該幀記為「確認」。
+\end{defn}
+
+\begin{prop}[偽軌跡壓制]\label{prop:falsetrack}
+設在固定影像位置,單幀出現偽「確認」的事件獨立且機率為 $p$。
+在 $k$ 幀窗口內,存在連續 $N$ 幀偽確認(即偽目標升級)之機率
+\[
+P_{\mathrm{false}}\;\le\;(k-N+1)\,p^{\,N}.
+\]
+例:$p=0.05$, $N=3$, $k=100$ 幀 $\Rightarrow P_{\mathrm{false}}\le 98\times1.25\times10^{-4}\approx1.2\%$;
+而真目標只要連續可見 $N$ 幀即被鎖定,之後容忍 $\le$ \texttt{max\_misses} 幀的短暫失蹤。
+\end{prop}
+
+\begin{proof}
+連續段可自 $k-N+1$ 個起點開始;每一起點處連續 $N$ 幀皆偽確認的機率為 $p^N$
+(獨立性)。對所有起點取聯集界(union bound)即得。
+\end{proof}
+
+\emph{延遲有界性。}FrameSource 僅保留最新幀,處理迴圈每次取走並清空,
+故系統內未處理幀數恆 $\le1$;端到端延遲上界為「單幀處理時間 + 一個擷取週期」,
+與來源幀率無關 —— 高負載時降的是\emph{取樣率}而非\emph{時效性}。
+
+\section{系統不變量}\label{sec:invariants}
+
+\begin{enumerate}
+\item \textbf{單一真相來源。}掃描姿態 $(\theta,\psi,\phi)$ 由
+\texttt{gimbal.scan\_pitch\_deg / scan\_yaw\_deg / scan\_roll\_deg} 一組設定值同時餵給
+(a) MAVLink 雲台指令與 (b) 幾何式 \eqref{eq:axes}--\eqref{eq:ray};
+指令與幾何在構造上不可能失配。協定限制(\texttt{manager} 無 roll 欄位)在啟動期以
+fail-fast 檢查排除。
+\item \textbf{有效性閘控。}雲台 ROI 鎖定期間實際角度不可知(開環無回授),
+估計一律無效化 --- 對應命題 \ref{prop:intersect} 的前提「姿態已知」失效時,
+系統選擇不輸出。
+\item \textbf{IDLE 而非沉默。}無目標時以限速 IDLE 訊息維持連結語意,
+地面站得以區分「沒有目標」與「系統當機」。
+\item \textbf{單一最佳目標。}只回報信心最高的確認軌跡,避免下游對多目標的歧義。
+\end{enumerate}
+
+\appendix
+\section{設定鍵 $\leftrightarrow$ 符號對照}
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}llll@{}}
+\toprule
+config 鍵 / 常數 & 符號 & 預設值 & 出處 \\
+\midrule
+\texttt{gimbal.scan\_pitch\_deg} & $\theta$ & $-90^\circ$ & \texttt{config.yaml} \\
+\texttt{gimbal.scan\_yaw\_deg} & $\psi$ & $0^\circ$ & \texttt{config.yaml} \\
+\texttt{gimbal.scan\_roll\_deg} & $\phi$ & $0^\circ$ & \texttt{config.yaml} \\
+\texttt{min/max\_operating\_altitude\_m} & $h$ 範圍 & $60/120$ m & \texttt{LocatorConfig} \\
+\texttt{assumed\_level\_error\_deg} & $\delta_{\mathrm{lvl}}$ & $3^\circ$ & \texttt{LocatorConfig} \\
+\texttt{heading\_error\_deg} & $\delta_{\mathrm{hdg}}$ & $3^\circ$ & \texttt{LocatorConfig} \\
+\texttt{gimbal\_pitch\_error\_deg} & $\delta_{\theta}$ & $2^\circ$ & \texttt{LocatorConfig} \\
+\texttt{gimbal\_yaw\_error\_deg} & $\delta_{\psi}$ & $2^\circ$ & \texttt{LocatorConfig} \\
+\texttt{altitude\_error\_ratio} & $\rho$ & $0.03$ & \texttt{LocatorConfig} \\
+\texttt{base\_error\_m} & $e_0$ & $3$ m & \texttt{LocatorConfig} \\
+\texttt{edge\_margin\_ratio} & 邊緣帶寬 & $0.08$ & \texttt{LocatorConfig} \\
+\texttt{min\_ground\_ray\_down\_component} & $\varepsilon$ & $10^{-6}$ & \texttt{LocatorConfig} \\
+\texttt{confirm.min\_containment} & $\tau$ & $0.8$ & \texttt{config.yaml} \\
+\texttt{track.confirm\_frames} & $N$ & $3$ & \texttt{config.yaml} \\
+\texttt{track.max\_misses} & --- & $5$ & \texttt{config.yaml} \\
+\texttt{EARTH\_RADIUS\_M} & $R$ & $6\,378\,137$ m & \texttt{locator.py} \\
+\bottomrule
+\end{tabular}
+\caption{本文所有符號與程式設定的對照。理論即實作:文中每條公式皆可在
+\texttt{geolocate/locator.py} 找到逐行對應。}
+\end{table}
+
+\end{document}
