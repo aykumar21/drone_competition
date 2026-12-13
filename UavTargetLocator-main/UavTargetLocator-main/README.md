@@ -1,82 +1,92 @@
-# UavTargetLocator (`uav-target-locator`)
+# UAV Target Locator (`uav-target-locator`)
 
-**2026 總統盃無人機競賽機載目標定位系統** — 非 DJI 無人機搭載 **GoPro + NVIDIA Jetson Orin + ArduPilot 飛控** (地面站:**Mission Planner**)。即時偵測「停在車上的紅色 X 標記」、確認 marker-on-car、對車輛進行 GPS 地理定位，並以 MAVLink `CAMERA_TRACKING_GEO_STATUS` 將單一最佳目標回報給 Mission Planner。競賽評分:辨識 + 定位誤差 **≤ 50 m 即獲滿分**。
+**2026 Presidential Cup Drone Competition – Onboard Target Geolocation System**
+
+A real-time target detection and geolocation system designed for **non-DJI drones equipped with a GoPro camera, NVIDIA Jetson Orin, and ArduPilot flight controller**, with **Mission Planner** as the ground control station.
+
+The system detects a **red X marker placed on a vehicle**, verifies the `marker-on-car` relationship, estimates the vehicle's GPS coordinates, and reports the single best target to Mission Planner via MAVLink `CAMERA_TRACKING_GEO_STATUS`.
+
+**Competition scoring:** Full marks are awarded when the target is correctly recognized and the geolocation error is **≤ 50 m**.
 
 ## Pipeline
 
+```text
+GoPro (USB) → capture → detect (RT-DETR) → confirm (marker-on-car) → track (continuous N frames)
+             → locate (geolocation + commanded gimbal angles + GoPro camera intrinsics)
+             → MAVLink CAMERA_TRACKING_GEO_STATUS
 ```
-GoPro (USB) → capture → detect (RT-DETR) → confirm (marker-on-car) → track (連續 N 幀)
-            → locate (geolocate + 雲台指令角度 + GoPro 內參) → MAVLink CAMERA_TRACKING_GEO_STATUS
-```
 
-- `capture.FrameSource` — 永遠取最新影格 (丟棄過期影格，延遲不累積)
-- `detector.Detector` — RT-DETR 偵測 `car` / `marker` 兩類
-- `confirm.confirm_targets` — 確認 marker 框足夠包含於 car 框內
-- `tracker.TargetTracker` — 連續多幀確認才鎖定目標，短暫丟失仍維持鎖定
-- `locate.locate` — 由車輛框 + 無人機遙測 + 相機內參 + 雲台指令角度推算目標 GPS (演算法 vendored 於 `geolocate/`，上游參考 `../drone-GPS-locate`)
-- `mavlink_sink.MavlinkTargetSink` — 限速回報單一最佳目標;無目標時回報 `IDLE` 而非停止發送
+- `capture.FrameSource` — Always retrieves the latest frame (discards outdated frames to prevent latency accumulation).
+- `detector.Detector` — Uses RT-DETR to detect two classes: `car` and `marker`.
+- `confirm.confirm_targets` — Verifies that the marker bounding box is sufficiently contained within the car bounding box.
+- `tracker.TargetTracker` — Locks onto a target only after confirmation across multiple consecutive frames. Maintains the lock even if the target is temporarily lost.
+- `locate.locate` — Estimates the target vehicle's GPS coordinates using the vehicle bounding box, drone telemetry, camera intrinsics, and commanded gimbal angles. The algorithm is vendored in `geolocate/`, with `../drone-GPS-locate` as the upstream reference.
+- `mavlink_sink.MavlinkTargetSink` — Reports only the single best target at a controlled transmission rate. When no target is available, it reports `IDLE` instead of stopping transmission.
 
-## 快速開始 — 開發機(無硬體)
+## Quick Start — Development Machine (Without Hardware)
 
-以影片檔 + 固定遙測跑完整 pipeline，不需 Jetson、相機或飛控:
+Run the complete pipeline using a video file and static telemetry. No Jetson, camera, or flight controller is required.
 
 ```bash
 cp config.example.yaml config.yaml
-# 編輯 config.yaml:
-#   source: /path/to/test_clip.mp4      # 或 rtsp:// 串流
+
+# Edit config.yaml:
+#   source: /path/to/test_clip.mp4      # or rtsp:// stream
 #   telemetry: static
 
 PYTHONPATH=src python -m uav_target_locator config.yaml
 ```
 
-開啟 `http://localhost:8010/` 觀看即時標註畫面，或輪詢 `/detections`、`/targets`。
+Open `http://localhost:8010/` to view the real-time annotated video, or poll the `/detections` and `/targets` endpoints.
 
-測試(全部離線，不需相機/飛控/網路):
+Run tests (completely offline; no camera, flight controller, or network required):
 
 ```bash
 python -m pytest tests/ -q
 ```
 
-## 部署 — Jetson Orin(飛行構型)
+## Deployment — Jetson Orin (Flight Configuration)
 
 ```bash
 pip install -e .
 uav-target-locator /etc/uav-target-locator/config.yaml
 ```
 
-飛行設定重點:
+Key flight configuration requirements:
 
-- `model:` 指向**在 Orin 上就地編譯**的 TensorRT `.engine` (engine 與硬體/版本綁定，不可從別台機器複製)
-- `intrinsics_json:` 指向 GoPro 校正檔(GoPro 桶狀畸變大，**校正為必要步驟**，以 `calibrate/` 產生)
-- `telemetry: mavlink` + `mavlink_url:` 指向飛控連線(直連 serial 或 mavlink-router UDP 分流)
+- `model:` — Must point to a TensorRT `.engine` file **compiled directly on the Jetson Orin**. TensorRT engines are hardware- and software-version-dependent and cannot be copied from another machine.
+- `intrinsics_json:` — Must point to the GoPro camera calibration file. GoPro cameras introduce significant barrel distortion, so **camera calibration is mandatory**. Use `calibrate/` to generate the calibration file.
+- `telemetry: mavlink` + `mavlink_url:` — Configure the flight controller connection using either a direct serial connection or MAVLink-router UDP forwarding.
 
-開機自動啟動(systemd)與 engine 編譯流程見 [`docs/deployment.md`](docs/deployment.md)。
+See [`docs/deployment.md`](docs/deployment.md) for the systemd automatic startup configuration and TensorRT engine compilation procedure.
 
-## Web 監看介面(bench 除錯用，非通訊通道)
+## Web Monitoring Interface (For Bench Debugging, Not a Communication Channel)
 
-| Endpoint | 用途 |
+| Endpoint | Purpose |
 |---|---|
-| `GET /` | 即時標註畫面(MJPEG) |
-| `GET /detections` | 所有原始偵測框 (含 GPS 估計) |
-| `GET /targets` | 通過確認 + 追蹤的 marker-on-car 目標 |
-| `POST /gimbal/nadir` | 解除 ROI 鎖定，雲台回到掃描角度 (預設 nadir) |
-| `POST /gimbal/lock/{track_id}` | 雲台鎖定指定目標 (ROI) |
+| `GET /` | Real-time annotated video stream (MJPEG) |
+| `GET /detections` | All raw detection bounding boxes, including GPS estimates |
+| `GET /targets` | Targets that have passed confirmation and tracking (`marker-on-car`) |
+| `POST /gimbal/nadir` | Releases the ROI lock and returns the gimbal to its scanning angle (default: nadir) |
+| `POST /gimbal/lock/{track_id}` | Locks the gimbal onto a specified target (ROI) |
 
-正式輸出通道是 MAVLink;雲台 ROI 鎖定期間，地理定位無效，系統會改發 `IDLE` 而非錯誤座標。
+The official output channel is MAVLink.
 
-## 文件
+**Important:** Geolocation is invalid while the gimbal is locked onto an ROI target. During this period, the system reports `IDLE` instead of transmitting potentially incorrect coordinates.
 
-| 文件 | 內容 |
+## Documentation
+
+| Document | Description |
 |---|---|
-| [`docs/README.md`](docs/README.md) | 完整專案說明與快速開始 |
-| [`docs/hardware.md`](docs/hardware.md) | GoPro USB 兩種擷取路徑、Orin 供電散熱、飛控↔Orin 連線 |
-| [`docs/calibration.md`](docs/calibration.md) | GoPro 相機校正 (必要)、Linear vs Wide/SuperView 注意事項 |
-| [`docs/mavlink.md`](docs/mavlink.md) | MAVLink 路由、`CAMERA_TRACKING_GEO_STATUS` 欄位對應、定位假設 |
-| [`docs/deployment.md`](docs/deployment.md) | Orin 上編譯 TensorRT engine、systemd 服務、日誌 |
-| [`docs/testing.md`](docs/testing.md) | Bench 驗證順序:單元測試 → 影片煙霧測試 → MAVLink loopback → 實地精度驗證 |
-| [`docs/gimbal.md`](docs/gimbal.md) | Tarot T-3D VI 雲台:接線、ArduPilot 參數、nadir 保持與目標鎖定 |
+| [`docs/README.md`](docs/README.md) | Complete project overview and quick-start guide |
+| [`docs/hardware.md`](docs/hardware.md) | Two GoPro USB capture methods, Jetson Orin power and thermal management, and flight controller ↔ Orin connectivity |
+| [`docs/calibration.md`](docs/calibration.md) | GoPro camera calibration (mandatory), and considerations for Linear vs. Wide/SuperView modes |
+| [`docs/mavlink.md`](docs/mavlink.md) | MAVLink routing, `CAMERA_TRACKING_GEO_STATUS` field mapping, and geolocation assumptions |
+| [`docs/deployment.md`](docs/deployment.md) | TensorRT engine compilation on Orin, systemd service configuration, and logging |
+| [`docs/testing.md`](docs/testing.md) | Bench validation sequence: unit tests → video smoke tests → MAVLink loopback → real-world accuracy validation |
+| [`docs/gimbal.md`](docs/gimbal.md) | Tarot T-3D VI gimbal: wiring, ArduPilot parameters, nadir stabilization, and target tracking |
 
-## 相依姊妹專案(不在此 repo 內)
+## Related Companion Projects (Not Included in This Repository)
 
-- **drone-GPS-locate**(本機 `../drone-GPS-locate`)— bbox→GPS 演算法上游參考。演算法已 vendor 進本專案 `src/uav_target_locator/geolocate/`，不再以套件安裝；演算法修正請在該 repo 開發後 diff 同步進來。
-- **`uav-yolo-detection`**(本機 `../uav-yolo-detection`)— 負責 RT-DETR 訓練與匯出，提供模型權重 (開發機用 `best.pt`，Orin 上另行編譯 `.engine`)。
+- **`drone-GPS-locate`** (local path: `../drone-GPS-locate`) — The upstream reference implementation for the bounding-box-to-GPS geolocation algorithm. The algorithm has already been vendored into this project under `src/uav_target_locator/geolocate/` and is no longer installed as a separate package. Any algorithm improvements should first be developed in that repository and then synchronized into this project through a diff.
+- **`uav-yolo-detection`** (local path: `../uav-yolo-detection`) — Responsible for RT-DETR model training and export. Provides model weights (`best.pt` for development machines; the `.engine` file must be compiled separately on the Jetson Orin).
