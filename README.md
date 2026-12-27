@@ -21,7 +21,7 @@ Open `http://<host>:8000/` for the surveillance dashboard.
 | Path | Purpose |
 |------|---------|
 | `scripts/pipeline_live.py` | Two-stage detect + GPS (core) |
-| `scripts/webapp.py` | Flask dashboard + MJPEG feed |
+| `scripts/webapp.py` | Flask dashboard + MJPEG feed | 
 | `scripts/geolocation.py` | Pinhole camera → GPS math |
 | `scripts/telemetry.py` | MAVLink / SRT / simulated telemetry |
 | `UavTargetLocator-main/` | Reference geolocation repo (vendored) |
