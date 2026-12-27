@@ -27,7 +27,7 @@ Open `http://<host>:8000/` for the surveillance dashboard.
 | `UavTargetLocator-main/` | Reference geolocation repo (vendored) |
 
 ## Models
-
+ 
 Place trained weights under `runs/` (gitignored):
 
 - `runs/car_yolov11s_1280_v2/weights/best.pt` (+ optional `.engine`)
