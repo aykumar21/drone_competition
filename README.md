@@ -37,5 +37,5 @@ Export TensorRT: `python scripts/export_trt.py`
 
 ## Notes
 
-- Datasets, videos, SRT files, and run outputs are kept locally (see `.gitignore`).
+- Datasets, videos, SRT files, and run outputs are kept locally (see `.gitignore`). 
 - Use system Python on Jetson (`/usr/bin/python3`); the bundled `.venv` may be x86-only.
