@@ -13,7 +13,7 @@ Jetson Orin pipeline: YOLO car detector → marker detector on car crops → GPS
 ``` 
  
 Open `http://<host>:8000/` for the surveillance dashboard.
-
+ 
 <img width="1847" height="964" alt="image (5)" src="https://github.com/user-attachments/assets/21924912-ef98-46b4-bef0-d3dbb23052ab" />
 
 ## Layout
