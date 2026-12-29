@@ -32,7 +32,7 @@ Place trained weights under `runs/` (gitignored):
 
 - `runs/car_yolov11s_1280_v2/weights/best.pt` (+ optional `.engine`)
 - `runs/marker_yolov11s_1280/weights/best.pt` (+ optional `.engine`) 
-
+ 
 Export TensorRT: `python scripts/export_trt.py`
 
 ## Notes
