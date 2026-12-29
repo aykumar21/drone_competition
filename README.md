@@ -10,7 +10,7 @@ Jetson Orin pipeline: YOLO car detector → marker detector on car crops → GPS
 
 # CLI live / offline pipeline
 /usr/bin/python3 scripts/pipeline_live.py --source testing_dataset --device 0
-```
+``` 
  
 Open `http://<host>:8000/` for the surveillance dashboard.
 
