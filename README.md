@@ -25,7 +25,7 @@ Open `http://<host>:8000/` for the surveillance dashboard.
 | `scripts/geolocation.py` | Pinhole camera → GPS math |
 | `scripts/telemetry.py` | MAVLink / SRT / simulated telemetry |
 | `UavTargetLocator-main/` | Reference geolocation repo (vendored) |
-
+ 
 ## Models
  
 Place trained weights under `runs/` (gitignored):
